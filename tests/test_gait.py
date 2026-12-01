@@ -155,6 +155,7 @@ def test_worker_stops_until_actual_feedback_and_controller_match(monkeypatch):
     from outdoor_nav.runtime import OutdoorExecutor
     import outdoor_nav.runtime as runtime
     node, status = task_node()
+    node.log_gait = lambda *args: OutdoorExecutor.log_gait(node, *args)
     task = submit(node, request())
     node.tasks.update(task["task_id"], state="navigating")
     node.owner = task["task_id"]

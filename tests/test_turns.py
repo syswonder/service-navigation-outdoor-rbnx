@@ -39,6 +39,26 @@ def test_small_turn_and_gradual_quarter_circle_do_not_stop():
     assert abs(g.turns[g.pending_turn()])==pytest.approx(math.pi)
 
 
+def test_display_bearing_tracks_ordered_waypoint_and_outgoing_turn_without_advancing():
+    g=guidance([p(0,0),p(4,0),p(4,4)])
+    assert g.next_waypoint(p(0,0))['yaw_rad']==pytest.approx(0.)
+    g.window(p(3.9,0))
+    turn=g.pending_turn()
+    index=g.index
+    waypoint=g.next_waypoint(p(4,0))
+    assert waypoint['y']>0 and waypoint['yaw_rad']==pytest.approx(math.pi/2)
+    assert g.index==index and turn not in g.completed_turns
+    g.complete_turn(turn)
+    assert g.next_waypoint(p(4,0))==waypoint
+    assert g.next_waypoint(waypoint)['yaw_rad'] is None
+
+
+def test_reference_deviation_does_not_jump_to_nearby_return_segment():
+    g=guidance([p(0,0),p(4,0),p(4,.3),p(0,.3)])
+    g.index=1
+    assert g.reference_deviation(p(1,.25))==pytest.approx(.25)
+
+
 def test_stairs_entry_waits_for_flat_corner_alignment_then_switches():
     reference=[p(0,0),p(4,0),p(4,4)]
     intervals=[{'start_m':0.,'end_m':4.,'gait':'flat','gait_code':FLAT},

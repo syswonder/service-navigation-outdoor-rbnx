@@ -119,6 +119,7 @@ class OutdoorExecutor(Executor):
             )
         ]
         self.gait_schedule = self.gait_task = None
+        self.gait_logged = self.gait_requested_at = None
         self.gait_pub = (self.create_publisher(UInt32, self.runtime["gait_output_topic"], 10)
                          if self.runtime.get("gait_switching_enabled", False) else None)
         self.path_pub = self.create_publisher(
@@ -258,6 +259,7 @@ class OutdoorExecutor(Executor):
                     or task["state"] not in ("planning", "navigating", "replanning")
                     or not task.get("intervals")):
                 self.gait_schedule = self.gait_task = None
+                self.gait_logged = self.gait_requested_at = None
                 return
             if self.gait_task != task["task_id"]:
                 self.gait_schedule = GaitSchedule(task["reference_path"], task["intervals"], self.config.get("gait_boundary_tolerance_m", .25))
@@ -294,8 +296,40 @@ class OutdoorExecutor(Executor):
             if command is not None:
                 self.gait_pub.publish(UInt32(data=command))
             self.tasks.update(task["task_id"], gait_status=status)
+            self.log_gait(status, now, position)
             if not status["motion_allowed"]:
                 self.command_pub.publish(Twist())
+
+    def log_gait(self, status, now, position):
+        """Timeline of gait requests, waits and timeouts; silent without a record."""
+        recorder = getattr(self, "recorder", None)
+        if recorder is None or not recorder.active:
+            return
+        target, reason = status.get("target_code"), status.get("reason")
+        confirmed, failed = bool(status.get("confirmed")), bool(status.get("failed"))
+        previous = getattr(self, "gait_logged", None)
+        previous_target, previous_reason, previous_failed = previous or (None, None, False)
+        since = getattr(self, "gait_requested_at", None)
+        waited = round(now - since, 2) if since is not None else None
+        fields = {
+            "target": target,
+            "actual": status.get("actual_code"),
+            "station_m": status.get("route_progress_m"),
+            "attempts": status.get("attempts"),
+            "pose": {k: position.get(k) for k in ("x", "y", "yaw")},
+        }
+        if target != previous_target:
+            self.gait_requested_at = now
+            recorder.event("gait_request", **fields)
+        elif failed and not previous_failed:
+            recorder.event("gait_timeout", reason=reason, waited_s=waited, **fields)
+        elif confirmed and previous_reason is not None:
+            recorder.event("gait_ready", waited_s=waited, **fields)
+        elif reason is not None and reason != previous_reason:
+            recorder.event("gait_wait", reason=reason, waited_s=waited, **fields)
+        self.gait_logged = (target, reason, failed)
+        if confirmed or target is None:
+            self.gait_requested_at = None
 
     def safety_tick(self):
         if correction_pending(self.geo, getattr(self, "handled_recovery", 0),
@@ -357,10 +391,13 @@ class OutdoorExecutor(Executor):
             self.command_pub.publish(Twist())
             await self.pause(.05)
 
-    def path_obstructed(self, points, position):
+    def path_obstruction(self, points, position):
         if self.controller_id() == "StairsFollowPath":
-            return False
-        return super().path_obstructed(points, position)
+            return None
+        return super().path_obstruction(points, position)
+
+    def path_obstructed(self, points, position):
+        return self.path_obstruction(points, position) is not None
 
     def on_geo(self, msg):
         self._state(msg, "geo")
@@ -452,8 +489,14 @@ class OutdoorExecutor(Executor):
             except (KeyError, TypeError):
                 task_state = None
         command, safe = self.raw_command, self.safe_command
+        navigation = self.status(False)['navigation_progress']
+        event_key = (navigation['action'], navigation['obstacle_state'], navigation['update_count'])
+        if event_key != getattr(self, 'navigation_logged', None):
+            recorder.event('navigation', **navigation)
+            self.navigation_logged = event_key
         recorder.state(
             task=task_state,
+            navigation=navigation,
             pose={"x": pose.get("x"), "y": pose.get("y"), "yaw": pose.get("yaw")}
             if pose
             else None,
@@ -463,6 +506,7 @@ class OutdoorExecutor(Executor):
             grade=geo.get("grade"),
             pose_age=geo.get("pose_age_s"),
             heading=(geo.get("heading") or {}).get("body_yaw_enu_rad"),
+            raw_imu_yaw_deg=(geo.get('imu_stream') or {}).get('yaw_deg'),
             cmd={"v": command.linear.x, "w": command.angular.z}
             if self.raw_received
             else None,
@@ -531,6 +575,51 @@ class OutdoorExecutor(Executor):
             return
         self.obstacle_scan_pub.publish(scan)
 
+    def navigation_progress(self, now, task, pose, health):
+        progress = dict(getattr(self, 'execution_progress', {}))
+        active = bool(task and task['state'] not in TERMINAL)
+        guidance = getattr(self, 'turn_guidance', None)
+        valid_pose = active and guidance is not None and health.get('tf') and health.get('localization') and health.get('heading')
+        waypoint = guidance.next_waypoint(pose) if valid_pose else None
+        waiting = progress.get('waiting_since')
+        action = 'idle'
+        if active:
+            if task.get('cancel_requested') or task['state'] == 'canceling':
+                action = 'stopping'
+            elif not all(health.get(k) for k in ('localization', 'heading', 'tf')):
+                action = 'waiting_localization'
+            elif not all(health.values()):
+                action = 'waiting_health'
+            elif task.get('intervals') and not (task.get('gait_status') or {}).get('motion_allowed'):
+                action = 'waiting_gait'
+            elif waiting is not None:
+                action = 'waiting_path'
+            elif progress.get('phase') == 'aligning':
+                action = 'aligning'
+            else:
+                action = {'navigating': 'following', 'replanning': 'replanning'}.get(task['state'], 'planning')
+        obstacle, hit = 'idle', None
+        if active:
+            if self.stairs_active():
+                obstacle = 'disabled'
+            elif not all(health.get(k) for k in ('lidar', 'global_map', 'localization', 'tf')):
+                obstacle = 'stale'
+            elif not progress.get('path'):
+                obstacle = 'unknown'
+            else:
+                hit = self.path_obstruction(progress['path'], pose)
+                obstacle = 'blocked' if hit else 'clear'
+        bearing = waypoint.get('yaw_rad') if waypoint else None
+        error = (math.atan2(math.sin(bearing-pose['yaw']), math.cos(bearing-pose['yaw']))
+                 if bearing is not None else None)
+        return dict(active=active, action=action, obstacle_state=obstacle, obstruction=hit,
+                    next_waypoint=waypoint, heading_error_rad=error,
+                    waypoint_distance_m=math.hypot(waypoint['x']-pose['x'], waypoint['y']-pose['y']) if waypoint else None,
+                    reference_deviation_m=guidance.reference_deviation(pose) if valid_pose else None,
+                    waiting_s=max(0., now-waiting) if active and waiting is not None else 0.,
+                    update_count=progress.get('update_count', 0), update_reason=progress.get('update_reason'),
+                    update_age_s=max(0., now-progress['updated_at']) if progress.get('updated_at') is not None else None)
+
     def status(self, include_task=True):
         now = time.monotonic()
         c = self.config
@@ -585,6 +674,11 @@ class OutdoorExecutor(Executor):
             health[name] = value and now - stamp < 5
         pose = self.pose()
         health["tf"] = pose is not None and pose["age_s"] < c.get("pose_timeout_s", 3.0)
+        guidance = getattr(self, "turn_guidance", None)
+        next_waypoint = (guidance.next_waypoint(pose)
+                         if guidance is not None and health["tf"] and owned
+                         and owned["state"] in ("planning", "navigating", "replanning")
+                         and not owned.get("cancel_requested") else None)
         return {
             "schema_version": 1,
             "ready": all(health.values()),
@@ -604,6 +698,8 @@ class OutdoorExecutor(Executor):
             "chassis": {**self.chassis, "fresh": 0 <= now-self.chassis_at < t},
             "feedback": g.get("feedback"),
             "pose": pose,
+            "next_waypoint": next_waypoint,
+            "navigation_progress": self.navigation_progress(now, owned, pose, health),
             "command_topic": self.runtime["velocity_output_topic"],
             "not_ready_reasons": [k for k, v in health.items() if not v],
             "measured_velocity": list(self.velocity)

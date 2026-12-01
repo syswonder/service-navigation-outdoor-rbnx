@@ -109,6 +109,12 @@ class Executor(Node):
         except Exception as error:
             self.get_logger().error(f"Recording did not finish: {error}")
 
+    def record_event(self, kind, **fields):
+        """Append one timeline event; a no-op when no task is being recorded."""
+        recorder = getattr(self, "recorder", None)
+        if recorder is not None:
+            recorder.event(kind, **fields)
+
     def on_clock(self, msg):
         value = msg.clock.sec + msg.clock.nanosec / 1e9
         with self.state_lock:
@@ -382,9 +388,10 @@ class Executor(Node):
         )
         self.command_pub.publish((override if override is not None else self.raw_command) if safe else Twist())
 
-    def path_obstructed(self, points, position):
+    def path_obstruction(self, points, position):
+        """Where the committed path meets an inflated costmap cell, if it does."""
         if not points or self.global_map is None:
-            return False
+            return None
         message = self.global_map
         meta = message.info
         closest = min(
@@ -394,7 +401,8 @@ class Executor(Node):
             ),
         )
         for point in points[closest:]:
-            if math.hypot(point["x"] - position["x"], point["y"] - position["y"]) > 8:
+            offset = math.hypot(point["x"] - position["x"], point["y"] - position["y"])
+            if offset > 8:
                 break
             col = int(
                 math.floor((point["x"] - meta.origin.position.x) / meta.resolution)
@@ -402,13 +410,19 @@ class Executor(Node):
             row = int(
                 math.floor((point["y"] - meta.origin.position.y) / meta.resolution)
             )
-            if (
-                0 <= row < meta.height
-                and 0 <= col < meta.width
-                and message.data[row * meta.width + col] >= 70
-            ):
-                return True
-        return False
+            if 0 <= row < meta.height and 0 <= col < meta.width:
+                cost = message.data[row * meta.width + col]
+                if cost >= 70:
+                    return {
+                        "x": point["x"],
+                        "y": point["y"],
+                        "ahead_m": offset,
+                        "cost": int(cost),
+                    }
+        return None
+
+    def path_obstructed(self, points, position):
+        return self.path_obstruction(points, position) is not None
 
     async def align_to_heading(self, target, task_id):
         """Hold zero translation until aligned; cancellation and readiness still gate output."""
@@ -738,7 +752,13 @@ class Executor(Node):
         # Intermediate leg-end orientations must not make the controller stop.
         # Commit skipped stations only after a complete obstacle-aware path
         # to a later station succeeds; a failed detour must not advance progress.
+        new_skips = confirmed_skips - set(guidance.skipped)
         guidance.skipped.update(confirmed_skips)
+        record = getattr(self, "record_event", None)
+        if record is not None:
+            for index in sorted(new_skips):
+                point = guidance.points[index]
+                record("skip", index=index, x=point["x"], y=point["y"])
         for a, b in zip(path.poses, path.poses[1:]):
             heading = math.atan2(
                 b.pose.position.y - a.pose.position.y,
@@ -772,6 +792,10 @@ class Executor(Node):
             if self.interrupted(task_id):
                 raise InterruptedError("Task canceled before planning")
             self.record_begin(task_id, state)
+            self.execution_progress = dict(task_id=task_id, phase="planning", path=[],
+                                           waiting_since=None, updated_at=None,
+                                           update_reason=None, update_count=0)
+            self.navigation_logged = None
             self.active_follow_requests, self.active_follow_results = follow_requests, follow_results
             from .core.guidance import gait_boundary_points
             guidance = RouteGuidance(state['reference_path'], self.pose() or state['reference_path'][0], state['goal'],
@@ -790,6 +814,7 @@ class Executor(Node):
             position = await self.wait_for_ready_pose(task_id)
             self.tasks.update(task_id, reference_path=route["reference_path"])
             current_points, follow_result = [], None
+            blocked_since, recovery_reset = None, False
             sent_window = None
             last_plan, last_send = -math.inf, -math.inf
             policy = self.config if self.hardware else {}
@@ -807,6 +832,8 @@ class Executor(Node):
                 recovery = (getattr(self, "handled_recovery", 0), getattr(self, "handled_epoch", None))
                 if recovery != recovery_used:
                     current_points, follow_result, sent_window = [], None, None
+                    self.execution_progress['path'] = []
+                    recovery_reset = True
                     # Keep ordered progress when localization correction invalidates the controller path.
                     budget = ProgressBudget(planner_patience_s=policy.get("planner_patience_s", 0.0),
                                             controller_patience_s=policy.get("controller_patience_s", 20.0))
@@ -817,6 +844,7 @@ class Executor(Node):
                         and math.dist((position['x'],position['y']),
                                       (guidance.points[turn]['x'],guidance.points[turn]['y'])) <= guidance.checkpoint_tolerance):
                     self.stopping = True
+                    self.execution_progress['phase'] = 'aligning'
                     self.tasks.update(task_id, reason="到达大转角，停车对准下一路段")
                     if not await self.release_controller(follow_requests,follow_results) or not await self.confirm_stop():
                         raise RuntimeError("Cannot confirm stop before corner alignment")
@@ -824,6 +852,7 @@ class Executor(Node):
                     if not await self.confirm_stop():
                         raise RuntimeError("Cannot confirm stop after corner alignment")
                     guidance.complete_turn(turn)
+                    self.execution_progress['phase'] = 'planning'
                     current_points, follow_result, sent_window, controller_used = [], None, None, None
                     # Rotation is intentional stationary time, not a controller stall.
                     budget = ProgressBudget(planner_patience_s=policy.get('planner_patience_s',0.),
@@ -946,6 +975,16 @@ class Executor(Node):
                             raise RuntimeError(
                                 "Cannot release controller while waiting for a path"
                             )
+                        if blocked_since is None:
+                            blocked_since = now
+                            self.execution_progress['waiting_since'] = time.monotonic()
+                            self.record_event(
+                                "blocked",
+                                reason=getattr(self, "planner_failure", None)
+                                or "planner returned no path",
+                                attempts=budget.planner_failures,
+                                pose={k: position.get(k) for k in ("x", "y", "yaw")},
+                            )
                         current_points, follow_result = [], None
                         self.tasks.update(
                             task_id,
@@ -955,13 +994,26 @@ class Executor(Node):
                         await self.pause(0.5)
                         continue
                     budget.planned(True, now)
+                    if blocked_since is not None:
+                        self.record_event(
+                            "unblocked",
+                            waited_s=round(now - blocked_since, 2),
+                            pose={k: position.get(k) for k in ("x", "y", "yaw")},
+                        )
+                        blocked_since = None
+                        self.execution_progress['waiting_since'] = None
+                    obstruction = (
+                        self.path_obstruction(current_points, position)
+                        if current_points and controller_id != 'StairsFollowPath'
+                        else None
+                    )
                     if (
                         not guidance_changed
                         and current_points
                         and follow_result
                         and not follow_result.done()
                     ):
-                        if not self.path_obstructed(current_points, position) and (
+                        if obstruction is None and (
                             now - last_send < 6
                             or (
                                 lateral_difference(points, current_points) < 0.45
@@ -970,6 +1022,15 @@ class Executor(Node):
                         ):
                             await self.pause(0.1)
                             continue
+                    replaced = bool(current_points)
+                    old_path_m = length(current_points)
+                    lateral_m = lateral_difference(points, current_points) if current_points else None
+                    trigger = (
+                        "obstacle" if obstruction is not None else
+                        "recovery" if recovery_reset else
+                        "guidance" if guidance_changed else
+                        "periodic"
+                    )
                     self.tasks.update(
                         task_id, state="replanning" if current_points else "planning"
                     )
@@ -1006,6 +1067,10 @@ class Executor(Node):
                         ]
                         + 1
                     )
+                    self.execution_progress.update(
+                        path=points, updated_at=time.monotonic(),
+                        update_reason=trigger if revision > 1 else 'initial',
+                        update_count=revision-1)
                     self.tasks.update(
                         task_id,
                         state="navigating",
@@ -1013,6 +1078,33 @@ class Executor(Node):
                         execution_path=points,
                         reason=None,
                     )
+                    event_pose = {k: position.get(k) for k in ("x", "y", "yaw")}
+                    if replaced:
+                        self.record_event(
+                            "replan",
+                            trigger=trigger,
+                            revision=revision,
+                            old_path_m=round(old_path_m, 2),
+                            new_path_m=round(length(points), 2),
+                            lateral_m=round(lateral_m, 2),
+                            pose=event_pose,
+                        )
+                        if obstruction is not None:
+                            self.record_event(
+                                "obstacle",
+                                **obstruction,
+                                path_m=round(old_path_m, 2),
+                                pose=event_pose,
+                            )
+                    else:
+                        self.record_event(
+                            "plan",
+                            trigger=trigger,
+                            revision=revision,
+                            path_m=round(length(points), 2),
+                            pose=event_pose,
+                        )
+                    recovery_reset = False
                     self.stopping = False
                     self.active_controller = controller_id
                     self.path_pub.publish(path)

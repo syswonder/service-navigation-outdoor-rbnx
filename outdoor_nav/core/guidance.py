@@ -309,6 +309,23 @@ class RouteGuidance:
         self.completed_turns.add(index)
         self.index = max(self.index, index+1)
 
+    def next_waypoint(self, position):
+        index = self.index
+        # At a turning checkpoint, show the outgoing waypoint while aligning.
+        if (index in self.turns and index not in self.completed_turns
+                and distance(position, self.points[index]) <= self.checkpoint_tolerance):
+            index += 1
+        target = self.target(index)
+        dx, dy = target['x'] - position['x'], target['y'] - position['y']
+        return {'x': target['x'], 'y': target['y'],
+                'yaw_rad': math.atan2(dy, dx) if math.hypot(dx, dy) > 1e-6 else None}
+
+    def reference_deviation(self, position):
+        # Use ordered progress so a nearby crossing cannot select another road.
+        segment = bisect_left(self.points.indices, self.index)
+        corners = self.points.corners
+        return projection(position, [corners[max(0, segment-1)], corners[segment]])['distance_m']
+
     @property
     def final_leg(self):
         return self.index == len(self.points) - 1

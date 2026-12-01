@@ -28,7 +28,7 @@
 | `state.jsonl` | 定位、里程计、三段指令（想发的/安全层改过的/发给底盘的）、底盘实际速度、步态、停车原因 | 10 Hz |
 | `imu.jsonl` | 加速度、角速度、姿态（含航向） | IMU 原始频率（默认 100 Hz） |
 | `scan.jsonl` | 2D 扫描，单位米，保留两位小数 | 2 Hz |
-| `events.jsonl` | 停车原因变化、步态切换、丢行统计 | 事件 |
+| `events.jsonl` | 规划/重规划、避障、步态等待、停车原因变化、丢行统计 | 事件 |
 | `result.json` | 结束状态和原因；**这个文件缺失说明服务异常退出** | 一次 |
 
 每行都带 `t`（Unix 秒）和 `mono`（单调时间）。复盘对齐用 `mono`，它不受系统对时影响。
@@ -43,6 +43,33 @@
 ```
 
 `pose` 是定位输出，`odom` 是里程计，`heading` 是融合后的航向（弧度）；三者对比能区分抖动来自定位、航向还是底盘。
+
+`raw_imu_yaw_deg` 保存原始 IMU 角度。`navigation` 与地图信息面板使用同一份状态，包含当前动作、路径障碍状态和受阻点、下一跟踪点、目标航向误差、途径点距离、当前参考路段偏差、等待通路时长，以及实际下发路径的更新原因、次数和时间。距离单位米，角度单位弧度；数据无效时使用 `null`。
+
+### 事件类型
+
+`events.jsonl` 里按时间顺序记下“为什么这么开”，复盘时先看它再对照 `state.jsonl`。
+
+| `event` | 什么时候写 | 关键字段 |
+|---|---|---|
+| `plan` | 首次规划出可行路径并下发 | `path_m`、`revision`、`pose` |
+| `replan` | 换了一条新路径（重新下发跟踪目标） | `trigger`、`revision`、`old_path_m`、`new_path_m`、`lateral_m` |
+| `obstacle` | 已下发的路径被代价地图膨胀层挡住 | `x`、`y`、`ahead_m`、`cost`、`path_m` |
+| `blocked` | 完全没有可行路径，停车等待 | `reason`（规划器原话）、`attempts` |
+| `unblocked` | 等待期间重新规划成功 | `waited_s` |
+| `skip` | 因障碍跳过参考路线上的采样点 | `index`、`x`、`y` |
+| `gait_request` | 请求切换步态（平路↔楼梯） | `target`、`actual`、`station_m` |
+| `gait_wait` | 等待切换的原因变化 | `reason`、`attempts`、`waited_s` |
+| `gait_ready` | 底盘反馈确认目标步态 | `waited_s`、`actual` |
+| `gait_timeout` | 准备或切换超时（随后停车、任务失败） | `reason`、`attempts`、`waited_s` |
+| `gait` | 底盘实际步态码变化 | `gait` |
+| `blockers` | 停车原因集合变化 | `reasons` |
+| `navigation` | 导航动作、路径障碍状态或路径更新次数变化 | 与 `state.jsonl.navigation` 相同 |
+| `stopped` | 任务结束，写盘统计 | `outcome`、`reason`、`bytes`、`dropped` |
+| `capped` | 单次记录达到大小上限，此后只记状态 | `limit_mb` |
+
+`replan` 的 `trigger` 有四种：`obstacle`（路径被挡）、`recovery`（定位纠偏后重规划）、
+`guidance`（路线窗口推进）、`periodic`（其他路径变化或重新跟踪）。这些事件只记录实际下发的路径，不记录每秒计算后继续沿用旧路径的情况；6 秒不是固定重规划周期。
 
 ## 不记录什么
 
