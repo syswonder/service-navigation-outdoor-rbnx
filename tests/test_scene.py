@@ -98,3 +98,18 @@ def test_costmap_proxy_works_in_check_mode_and_preserves_layer_failures():
         assert calls==[('global',False),('local',False)]
     finally:
         server.shutdown();server.server_close()
+
+
+def test_installed_antenna_offset_matches_body_map_but_not_legacy_antenna_map(nav, tmp_path):
+    import json
+    from types import SimpleNamespace
+    config = tmp_path/'localization.json'
+    config.write_text(json.dumps({'antenna_xy_m': [-.11, 0.]}))
+    nav.localization = SimpleNamespace(config_path=config)
+    nav.execution.value['coordinate_reference']['antenna_xy_m'] = [-.11, 0.]
+    assert nav.status()['coordinate_reference_matches_map']
+    assert nav.status()['ready']
+    nav.map_reference_point = 'gnss_antenna'
+    assert not nav.status()['coordinate_reference_matches_map']
+    assert not nav.status()['ready']
+    assert '历史姿态' in nav.status()['detail']

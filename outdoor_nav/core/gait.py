@@ -107,7 +107,10 @@ class GaitSchedule:
         for interval in self.intervals:
             if interval["gait"] != "stairs":
                 continue
-            a, b = max(0., interval["start_m"] - 1.), min(total, interval["end_m"] + 1.)
+            # Enter stairs 1 m early, but leave stairs exactly at the recorded
+            # boundary: staying in the stairs gait past the last step leaves the
+            # chassis too sluggish to turn onto the following flat leg.
+            a, b = max(0., interval["start_m"] - 1.), min(total, interval["end_m"])
             if self.stairs and a <= self.stairs[-1][1]:
                 self.stairs[-1][1] = max(b, self.stairs[-1][1])
             else:
@@ -117,9 +120,7 @@ class GaitSchedule:
         self.switch_started = None
         self.prepare_started = None
         self.failed = False
-        # The robot ignores pure-rotation commands in the stairs gait, so a
-        # rotation on a stairs section temporarily overrides the target to the
-        # flat gait: switch to flat, rotate, then switch back to stairs.
+        # Planned flat-ground turns can defer the next stairs interval.
         self.rotation_hold = False
         self.rotation_since = None
 
@@ -128,11 +129,13 @@ class GaitSchedule:
                for a, b in self.stairs):
             return STAIRS
         for item in self.intervals:
+            if item["gait"] == "stairs":
+                continue
             if item["start_m"] <= station <= item["end_m"]:
                 return FLAT if item["gait"] == "flat" else None
         return None
 
-    def tick(self, position, now, actual, feedback_age_s, eligible, stopped=False, timeout_s=5., prepare_timeout_s=15., rotating=False):
+    def tick(self, position, now, actual, feedback_age_s, eligible, stopped=False, timeout_s=5., prepare_timeout_s=15., rotating=False, flat_turn_station=None):
         station = self.route.update(position)
         desired = self.desired(station)
         # The chassis turns in place in the stairs gait as well (field check
@@ -141,6 +144,15 @@ class GaitSchedule:
         # and the robot never got up a step.
         self.rotation_hold = False
         target = desired
+        # Do not enter stairs early while an approaching flat-ground corner is pending.
+        if flat_turn_station is not None:
+            for before, after in zip(self.intervals,self.intervals[1:]):
+                boundary = after['start_m']
+                if (before['gait'] == 'flat' and after['gait'] == 'stairs'
+                        and boundary-1. <= flat_turn_station <= boundary+self.route.checkpoint_tolerance
+                        and boundary-1. <= station <= flat_turn_station+self.route.checkpoint_tolerance):
+                    target = FLAT
+                    break
         if target != self.target:
             self.target, self.last_sent, self.attempts = target, -math.inf, 0
             self.switch_started = self.prepare_started = None

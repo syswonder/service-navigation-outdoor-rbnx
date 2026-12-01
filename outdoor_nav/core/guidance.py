@@ -235,7 +235,8 @@ class RouteGuidance:
     points rather than treating every road vertex as a stopping goal.
     """
 
-    def __init__(self, reference, start, goal, checkpoints=(), checkpoint_tolerance=.25):
+    def __init__(self, reference, start, goal, checkpoints=(), checkpoint_tolerance=.25,
+                 turn_degrees=None, turn_support_m=.8):
         points = []
         reference = insert_checkpoints(reference, checkpoints)
         self.checkpoint_tolerance = checkpoint_tolerance
@@ -270,6 +271,43 @@ class RouteGuidance:
         self.adjusted = {}
         self.checkpoints = {index for index in self.points.indices
                             if any(distance(self.points[index], p) < 1e-6 for p in checkpoints)}
+        self.turns = {}
+        self.completed_turns = set()
+        if turn_degrees is not None:
+            for i in range(1, len(corners)-1):
+                corner = corners[i]
+                def support(step):
+                    previous, remaining, j = corner, turn_support_m, i+step
+                    while 0 <= j < len(corners):
+                        point = corners[j]
+                        length = distance(previous, point)
+                        if length >= remaining:
+                            ratio = remaining/length
+                            return {k:previous[k]+ratio*(point[k]-previous[k]) for k in ('x','y')}
+                        remaining -= length
+                        previous, j = point, j+step
+                    return previous
+                before, after = support(-1), support(1)
+                def heading(a,b):
+                    return math.atan2(b['y']-a['y'], b['x']-a['x'])
+                def difference(a,b):
+                    return abs(math.degrees(math.atan2(math.sin(a-b),math.cos(a-b))))
+                incoming, outgoing = heading(before,corner), heading(corner,after)
+                local_in, local_out = heading(corners[i-1],corner), heading(corner,corners[i+1])
+                # A continuous curve has small local turns even if its total bend is large.
+                if (difference(incoming,outgoing) >= turn_degrees
+                        and difference(local_in,local_out) >= turn_degrees
+                        and difference(incoming,local_in) <= 25
+                        and difference(outgoing,local_out) <= 25):
+                    self.turns[self.points.indices[i]] = outgoing
+        self.checkpoints.update(self.turns)
+
+    def pending_turn(self):
+        return next((i for i in self.turns if i not in self.completed_turns), None)
+
+    def complete_turn(self, index):
+        self.completed_turns.add(index)
+        self.index = max(self.index, index+1)
 
     @property
     def final_leg(self):
@@ -289,6 +327,8 @@ class RouteGuidance:
         Neither test can skip ahead to a spatially adjacent, later road segment.
         """
         while not self.final_leg:
+            if self.index in self.turns and self.index not in self.completed_turns:
+                break
             if self.index in self.skipped:
                 self.index += 1
                 continue

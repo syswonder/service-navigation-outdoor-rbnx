@@ -366,6 +366,7 @@ class Executor(Node):
         return "FollowPath"
 
     def safety_tick(self):
+        override = getattr(self, "align_override", None)
         state = (
             self.tasks.snapshot(self.owner, include_paths=False) if self.owner else None
         )
@@ -376,10 +377,10 @@ class Executor(Node):
             and state["state"] in ("navigating", "replanning")
             and self.status(False)["ready"]
             and self.motion_allowed(state)
-            and time.monotonic() - self.raw_received
+            and time.monotonic() - (getattr(self, "align_received", 0.) if override is not None else self.raw_received)
             < (self.config["command_timeout_s"] if self.hardware else 0.5)
         )
-        self.command_pub.publish(self.raw_command if safe else Twist())
+        self.command_pub.publish((override if override is not None else self.raw_command) if safe else Twist())
 
     def path_obstructed(self, points, position):
         if not points or self.global_map is None:
@@ -408,6 +409,37 @@ class Executor(Node):
             ):
                 return True
         return False
+
+    async def align_to_heading(self, target, task_id):
+        """Hold zero translation until aligned; cancellation and readiness still gate output."""
+        tolerance = self.config.get("align_yaw_tolerance_rad", math.radians(10))
+        min_w = self.config.get("min_angular_speed_rps", 0.1)
+        max_w = self.config.get("max_angular_speed_rps", 0.4)
+        self.stopping = True
+        self.align_override = None
+        self.command_pub.publish(Twist())
+        try:
+            while True:
+                self.stopping = True
+                if self.interrupted(task_id):
+                    raise InterruptedError("Task canceled while aligning")
+                position = await self.wait_for_ready_pose(task_id)
+                diff = math.atan2(math.sin(target-position['yaw']), math.cos(target-position['yaw']))
+                if abs(diff) <= tolerance:
+                    return
+                twist = Twist()
+                twist.angular.z = math.copysign(max(min_w,min(max_w,abs(diff)*1.5)),diff)
+                self.tasks.update(task_id, state="navigating", reason="原地转向，对准下一路段")
+                self.active_controller = self.controller_id()
+                self.align_received = time.monotonic()
+                self.align_override = twist
+                self.stopping = False
+                await self.pause(0.05)
+        finally:
+            self.stopping = True
+            self.align_override = None
+            self.command_pub.publish(Twist())
+
 
     async def pause(self, seconds=0.05):
         future = Future()
@@ -741,6 +773,13 @@ class Executor(Node):
                 raise InterruptedError("Task canceled before planning")
             self.record_begin(task_id, state)
             self.active_follow_requests, self.active_follow_results = follow_requests, follow_results
+            from .core.guidance import gait_boundary_points
+            guidance = RouteGuidance(state['reference_path'], self.pose() or state['reference_path'][0], state['goal'],
+                checkpoints=gait_boundary_points(state['reference_path'],state.get('intervals',[])),
+                checkpoint_tolerance=self.config.get('gait_boundary_tolerance_m',.25),
+                turn_degrees=self.config.get('corner_turn_degrees',55.),
+                turn_support_m=self.config.get('corner_support_m',.8))
+            self.turn_guidance = guidance
             self.tasks.update(task_id, state="planning")
             position = await self.wait_for_ready_pose(task_id)
             # Preview and execution use exactly the same road-preference policy.
@@ -749,10 +788,6 @@ class Executor(Node):
             tolerance = state.get("arrival_tolerance_m") or self.arrival_tolerance
             goal_point = state["goal"]
             position = await self.wait_for_ready_pose(task_id)
-            from .core.guidance import gait_boundary_points
-            guidance = RouteGuidance(route["reference_path"], position, goal_point,
-                checkpoints=gait_boundary_points(route["reference_path"], state.get("intervals", [])),
-                checkpoint_tolerance=self.config.get("gait_boundary_tolerance_m", .25))
             self.tasks.update(task_id, reference_path=route["reference_path"])
             current_points, follow_result = [], None
             sent_window = None
@@ -776,6 +811,25 @@ class Executor(Node):
                     budget = ProgressBudget(planner_patience_s=policy.get("planner_patience_s", 0.0),
                                             controller_patience_s=policy.get("controller_patience_s", 20.0))
                     recovery_used = recovery
+                guidance.window(position)
+                turn = guidance.pending_turn()
+                if (turn is not None and guidance.index == turn
+                        and math.dist((position['x'],position['y']),
+                                      (guidance.points[turn]['x'],guidance.points[turn]['y'])) <= guidance.checkpoint_tolerance):
+                    self.stopping = True
+                    self.tasks.update(task_id, reason="到达大转角，停车对准下一路段")
+                    if not await self.release_controller(follow_requests,follow_results) or not await self.confirm_stop():
+                        raise RuntimeError("Cannot confirm stop before corner alignment")
+                    await self.align_to_heading(guidance.turns[turn],task_id)
+                    if not await self.confirm_stop():
+                        raise RuntimeError("Cannot confirm stop after corner alignment")
+                    guidance.complete_turn(turn)
+                    current_points, follow_result, sent_window, controller_used = [], None, None, None
+                    # Rotation is intentional stationary time, not a controller stall.
+                    budget = ProgressBudget(planner_patience_s=policy.get('planner_patience_s',0.),
+                                            controller_patience_s=policy.get('controller_patience_s',20.))
+                    self.tasks.update(task_id, state="planning", reason=None)
+                    continue
                 controller_id = self.controller_id()
                 if controller_used is not None and controller_id != controller_used:
                     self.stopping = True
@@ -979,6 +1033,8 @@ class Executor(Node):
                 if self.clock_rewound:
                     outcome, reason = "failed", "Simulation clock moved backward"
                 self.stopping = True
+                self.align_override = None
+                self.turn_guidance = None
                 released = await self.release_controller(
                     follow_requests, follow_results
                 )

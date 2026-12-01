@@ -33,6 +33,7 @@ from .configuration import load_runtime
 from .recorder import Recorder
 from .core.scan_health import acquisition_time, acquisition_monotonic, healthy_scan
 from .core.gait import GaitSchedule, STAIRS, chassis_prepared
+from .core.guidance import projection
 from .core.scan_gate import stairs_obstacle_off
 from std_srvs.srv import Empty
 from .core.tasks import TaskStore, TERMINAL
@@ -72,6 +73,8 @@ class OutdoorExecutor(Executor):
         self.cloud_preview, self.cloud_preview_at = None, -math.inf
         self.velocity, self.velocity_at = (math.inf, math.inf), 0.0
         self.owner, self.stopping = None, True
+        self.align_override = None
+        self.turn_guidance = None
         self.stop_failure = None
         self.stop_recovery = None
         self.stop_recovering = False
@@ -271,12 +274,13 @@ class OutdoorExecutor(Executor):
             health = self.status(False)["health"]
             eligible = (all(v for k, v in health.items() if k != "chassis")
                         and chassis_prepared(body, received_age))
-            # The stairs gait does not honour pure rotation, so rotations on a
-            # stairs section temporarily switch the gait to flat (see
-            # GaitSchedule.tick); detect them from the fresh controller output.
+            # Ordinary controller rotation does not change gait. Planned corners
+            # before stairs explicitly retain flat gait until alignment completes.
             raw = self.raw_command
             rotating = (0 <= now - self.raw_received < self.config.get("command_timeout_s", 0.5)
                         and abs(raw.linear.x) < 0.02 and abs(raw.angular.z) > 0.02)
+            guidance = getattr(self, 'turn_guidance', None)
+            turn = guidance.pending_turn() if guidance is not None else None
             command, status = self.gait_schedule.tick(
                 position, now, body.get("gait"), max(motion_age, received_age), eligible,
                 stopped=(self.stationary_since is not None
@@ -284,7 +288,9 @@ class OutdoorExecutor(Executor):
                          and now-self.velocity_at < self.config.get("localization_timeout_s", 3.0)),
                 timeout_s=self.config["gait_switch_timeout_s"],
                 prepare_timeout_s=self.config.get("gait_prepare_timeout_s", 15.),
-                rotating=rotating)
+                rotating=rotating,
+                flat_turn_station=(projection(guidance.points[turn],task['reference_path'])['offset_m']
+                                   if turn is not None else None))
             if command is not None:
                 self.gait_pub.publish(UInt32(data=command))
             self.tasks.update(task["task_id"], gait_status=status)
@@ -594,6 +600,8 @@ class OutdoorExecutor(Executor):
             "gait_switching_enabled": self.runtime.get("gait_switching_enabled", False),
             "local_avoidance_enabled": not self.owner or self.controller_id() == "FollowPath",
             "heading": g.get("heading"),
+            "rtk": g.get("rtk") if now-self.geo_at < c.get("localization_timeout_s", 3.0) else None,
+            "chassis": {**self.chassis, "fresh": 0 <= now-self.chassis_at < t},
             "feedback": g.get("feedback"),
             "pose": pose,
             "command_topic": self.runtime["velocity_output_topic"],

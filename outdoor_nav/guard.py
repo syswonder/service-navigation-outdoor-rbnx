@@ -97,10 +97,16 @@ class Watchdog(Node):
             if all(math.isfinite(v) for v in (x, y, z)):
                 # No reverse or lateral motion until rear coverage is validated.
                 output.linear.x = max(0.0, min(self.config["max_speed_mps"], x))
-                output.angular.z = max(
+                z_clamped = max(
                     -self.config["max_angular_speed_rps"],
                     min(self.config["max_angular_speed_rps"], z),
                 )
+                # The chassis has a turn dead-zone: commands below this are
+                # ignored, so lift any non-zero turn above the dead-zone.
+                min_w = self.config.get("min_angular_speed_rps", 0.0)
+                if z_clamped and abs(z_clamped) < min_w:
+                    z_clamped = min_w if z_clamped > 0 else -min_w
+                output.angular.z = z_clamped
             else:
                 blockers.append("nonfinite_command")
         self.pub.publish(output)

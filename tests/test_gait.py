@@ -34,14 +34,13 @@ def test_rotation_keeps_the_stairs_gait():
         assert state["target_code"] == STAIRS and state["confirmed"]
 
 
-def test_one_meter_before_and_after_boundaries():
+def test_one_meter_before_and_exact_boundary():
     schedule = GaitSchedule(REFERENCE, INTERVALS)
     assert tick(schedule, 3.99)[1]["target_code"] == FLAT
     assert tick(schedule, 4.)[0] == STAIRS
     tick(schedule, 5., .5, STAIRS)
-    tick(schedule, 10., .8, STAIRS)
-    assert tick(schedule, 10.99, 1., STAIRS)[1]["confirmed"]
-    assert tick(schedule, 11., 2., STAIRS)[0] == FLAT
+    assert tick(schedule, 9.5, 1., STAIRS)[1]["confirmed"]
+    assert tick(schedule, 10., 2., STAIRS)[0] == FLAT
 
 
 def test_retry_is_bounded_and_requires_measured_stop_and_real_feedback():
@@ -76,8 +75,7 @@ def test_reverse_route_and_start_inside_stairs():
     inside = GaitSchedule(REFERENCE, [{"start_m":0., "end_m":3., "gait":"stairs", "gait_code":STAIRS},
                                      {"start_m":3., "end_m":20., "gait":"flat", "gait_code":FLAT}])
     assert tick(inside,0.)[0] == STAIRS
-    tick(inside,3.,.5,STAIRS)
-    assert tick(inside,4.,1.,STAIRS)[0] == FLAT
+    assert tick(inside,3.,.5,STAIRS)[0] == FLAT
 
 
 def test_nearby_stairs_merge_and_parallel_road_does_not_skip_progress():
@@ -89,7 +87,7 @@ def test_nearby_stairs_merge_and_parallel_road_does_not_skip_progress():
         {"start_m":7., "end_m":20., "gait":"flat", "gait_code":FLAT},
     ]
     schedule = GaitSchedule(REFERENCE, intervals)
-    assert schedule.stairs == [[1.,8.]]
+    assert schedule.stairs == [[1.,7.]]
     assert tick(schedule,4.5,actual=STAIRS)[1]["target_code"] == STAIRS
     route = RouteStation([{"x":0.,"y":0.},{"x":20.,"y":0.},{"x":20.,"y":1.},{"x":0.,"y":1.}])
     assert route.update({"x":5.,"y":1.}) == 5.

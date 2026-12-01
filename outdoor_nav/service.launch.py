@@ -43,7 +43,9 @@ def nodes(context):
         "lookahead_dist": .5, "min_lookahead_dist": .25, "max_lookahead_dist": .6,
         "use_velocity_scaled_lookahead_dist": False,
         "rotate_to_heading_angular_vel": min(.2, robot["max_angular_speed_rps"]),
-        "use_rotate_to_heading": True, "allow_reversing": False,
+        # Stairs gait barely responds to in-place rotation, so never rotate in
+        # place here: steer while moving forward instead. Only flat can rotate.
+        "use_rotate_to_heading": False, "allow_reversing": False,
         "max_angular_accel": .6, "transform_tolerance": robot["transform_tolerance_s"],
         "use_collision_detection": False, "use_cost_regulated_linear_velocity_scaling": False,
         "use_regulated_linear_velocity_scaling": True,

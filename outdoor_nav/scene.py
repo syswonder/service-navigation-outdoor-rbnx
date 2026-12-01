@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -92,7 +94,8 @@ class AtlasLocalization:
 
 class SceneNavigation:
     def __init__(self, run_dir="rbnx-build/scene_requests", execution=None, policy=None,
-                 execution_enabled=False, localization_config_path=None, navigation_http_url=None):
+                 execution_enabled=False, localization_config_path=None, navigation_http_url=None,
+                 chassis_script_path=None):
         if navigation_http_url is not None:
             address = urlsplit(navigation_http_url)
             if (address.scheme != 'http' or address.hostname not in ('127.0.0.1', 'localhost', '::1')
@@ -100,7 +103,9 @@ class SceneNavigation:
                     or address.path not in ('', '/')):
                 raise ValueError('navigation_http_url must be a local HTTP origin')
         self.navigation_http_url = navigation_http_url.rstrip('/') if navigation_http_url else None
+        self.chassis_script_path = chassis_script_path
         self.current_map = None
+        self.map_reference_point = "base_link"
         self.localization_log = None
         self.localization_logged_at = -float("inf")
         self.localization_logged_stage = None
@@ -110,6 +115,32 @@ class SceneNavigation:
         self.run_dir = Path(run_dir)
         self.lock = threading.RLock()
         self.policy = {"fixed_arrival_m": 3.0, "float_arrival_m": 3.0, **(policy or {})}
+
+    def control_chassis(self, payload):
+        if not self.execution_enabled or not self.chassis_script_path:
+            raise ValueError("此部署未启用底盘控制")
+        action, value = payload.get("action"), payload.get("value")
+        if action == "mode" and type(value) is int and value in (0, 1):
+            args = ["--mode", str(value)]
+        elif action == "gait" and value in ("flat", "stairs"):
+            args = ["--gait", value]
+        elif action in ("stand", "crouch") and value is None:
+            args = ["--" + action]
+        else:
+            raise ValueError("请选择有效的底盘模式、步态或站起操作")
+        with self.lock:
+            task = self.execution.status().get("task") or {}
+            if task.get("state") in ("accepted", "planning", "navigating", "replanning", "canceling"):
+                raise ValueError("请先取消导航，等待任务结束后再操作底盘")
+            try:
+                result = subprocess.run(
+                    [sys.executable, self.chassis_script_path, *args, "--timeout", "8"],
+                    capture_output=True, text=True, timeout=10,
+                )
+            except subprocess.TimeoutExpired as error:
+                raise ValueError("底盘操作超时，尚未确认切换成功") from error
+            detail = (result.stdout + result.stderr).strip()
+            return {"ok": result.returncode == 0, "detail": detail or "底盘未返回操作结果"}
 
     def costmap(self, layer):
         if layer not in ('global', 'local'):
@@ -152,6 +183,7 @@ class SceneNavigation:
             if self.localization:
                 self.localization.bind(snapshot)
             self.current_map = {k:snapshot[k] for k in ('map_id', 'version', 'origin_wgs84')}
+            self.map_reference_point = snapshot.get("reference_point", "base_link")
 
     def status(self, *_):
         value = self.execution.status()
@@ -159,17 +191,23 @@ class SceneNavigation:
             raise ValueError(value['error'])
         reference = value.get("coordinate_reference") or {}
         current = self.current_map
+        antenna = (json.loads(self.localization.config_path.read_text()).get("antenna_xy_m", [0., 0.])
+                   if self.localization else [0., 0.])
+        antenna_map = self.map_reference_point == "gnss_antenna" and any(antenna)
         matches = (
+            not antenna_map and
             current is not None and reference.get("frame_id") == "map"
             and reference.get("axes") == "east_north"
             and reference.get("origin_wgs84") == current["origin_wgs84"]
             and reference.get("map_id") == current["map_id"]
             and reference.get("version") == current["version"]
             and reference.get("map_offset_xy_m") == [0.0, 0.0]
-            and reference.get("antenna_xy_m") == [0.0, 0.0]
+            and reference.get("antenna_xy_m") == antenna
             and reference.get("reference_point") == "base_link"
         )
         value = {**value, "coordinate_reference_matches_map": matches}
+        if antenna_map:
+            value["detail"] = "当前地图记录的是天线轨迹；已配置天线偏移，需要按机器人中心重新采样或使用历史姿态迁移地图"
         if not self.execution_enabled:
             value["ready"] = False
             value["not_ready_reasons"] = [*value.get("not_ready_reasons", []), "scene_execution_disabled"]
