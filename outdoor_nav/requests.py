@@ -96,7 +96,7 @@ def submit(node, payload):
             if (ref.get("frame_id") != "map" or ref.get("axes") != "east_north"
                     or ref.get("origin_wgs84") != metadata["origin_wgs84"]
                     or ref.get("map_offset_xy_m") != [0., 0.]
-                    or ref.get("antenna_xy_m") != [0., 0.]):
+                    or ref.get("reference_point") not in ("base_link", "gnss_antenna")):
                 raise ApiError(409, "Route and live localization coordinate references differ")
             if ref.get("map_id") is not None and (ref.get("map_id") != metadata["map_id"]
                                                   or ref.get("version") != metadata["map_version"]):

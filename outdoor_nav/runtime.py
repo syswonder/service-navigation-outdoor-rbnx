@@ -40,6 +40,7 @@ from .core.tasks import TaskStore, TERMINAL
 from .executor import Executor, LATCHED
 from .http import serve, ApiError
 from .requests import submit
+from .heading_calibration import StraightSurvey, forward_obstacle
 from .localization_policy import continuation_allowed, arrival_confirmed
 
 
@@ -73,6 +74,8 @@ class OutdoorExecutor(Executor):
         self.cloud_preview, self.cloud_preview_at = None, -math.inf
         self.velocity, self.velocity_at = (math.inf, math.inf), 0.0
         self.owner, self.stopping = None, True
+        self.heading_survey = StraightSurvey()
+        self.heading_save_started = False
         self.align_override = None
         self.turn_guidance = None
         self.stop_failure = None
@@ -332,11 +335,136 @@ class OutdoorExecutor(Executor):
             self.gait_requested_at = None
 
     def safety_tick(self):
+        with self.state_lock:
+            if self.heading_survey.active:
+                self.calibration_tick()
+                return
         if correction_pending(self.geo, getattr(self, "handled_recovery", 0),
                               getattr(self, "handled_epoch", None)):
             self.command_pub.publish(Twist())
             return
         return super().safety_tick()
+
+    def calibration_request(self, payload):
+        with self.state_lock:
+            survey = self.heading_survey
+            action = payload.get('action')
+            if action == 'cancel':
+                if survey.phase == 'saving':
+                    return dict(ok=True, detail='机器人已停止，正在保存校准结果')
+                survey.token = None
+                if survey.active:
+                    survey.fail('用户停止校准，原配置保留', canceled=True)
+                    self.command_pub.publish(Twist())
+                return dict(ok=True, calibration=survey.snapshot())
+            if action not in ('prepare', 'start'):
+                raise ValueError('Unknown calibration action')
+            if survey.active or self.owner is not None or any(
+                    t.state not in TERMINAL for t in self.tasks.tasks.values()):
+                raise ValueError('请先结束导航或正在进行的校准')
+            self.calibration_health()
+            if (not self.stationary_since or time.monotonic()-self.stationary_since < self.config['stop_hold_s']):
+                raise ValueError('请先让机器人停止并保持静止')
+            if forward_obstacle(self.scan, self.config['footprint_radius_m']):
+                raise ValueError('前方 2 米内有障碍，请选择开阔平地')
+            if action == 'prepare':
+                return survey.prepare(time.monotonic(), payload.get('distance_m', 10.))
+            survey.start(payload.get('token'), self.geo, time.monotonic())
+            survey.phase = 'preparing'
+            self.heading_gait_requested = -math.inf
+            self.heading_save_started = False
+            self.heading_progress = (survey.distance, time.monotonic())
+            self.stopping = True
+            return dict(ok=True, calibration=survey.snapshot())
+
+    def calibration_health(self):
+        status = self.status(False)
+        if not status['ready']:
+            raise ValueError('校准未就绪：'+', '.join(status['not_ready_reasons']))
+        if self.geo.get('estimator_mode') != 'rtk':
+            raise ValueError('航向校准需要直接 RTK 位置模式')
+        if not self.geo.get('heading_calibration', {}).get('enabled'):
+            raise ValueError('定位服务尚未启用航向校准保存')
+        if self.geo.get('grade') != 'fixed':
+            raise ValueError('航向校准需要 RTK 固定解')
+        hacc = (self.geo.get('rtk') or {}).get('horizontal_accuracy_m')
+        if type(hacc) not in (int,float) or not math.isfinite(hacc) or hacc <= 0:
+            raise ValueError('RTK 定位精度数据不可用')
+        if self.chassis.get('gait') not in (4097, 12290):
+            raise ValueError('请先选择平地步态')
+        if not chassis_prepared(self.chassis, time.monotonic()-self.chassis_at):
+            raise ValueError('底盘状态未就绪：请确认导航模式、站立状态和反馈连接')
+        if self.chassis.get('gait') != 12290:
+            if self.heading_survey.phase in ('running', 'stopping'):
+                raise ValueError('导航平地步态已退出，校准停止')
+            if self.gait_pub is None:
+                raise ValueError('此部署未启用自动步态切换')
+        if self.geo.get('imu_stream', {}).get('state') != 'normal':
+            raise ValueError('IMU 数据不完整，请先恢复连接')
+
+    def calibration_tick(self):
+        survey, output = self.heading_survey, Twist()
+        try:
+            if survey.phase != 'saving':
+                self.calibration_health()
+                if survey.phase == 'preparing':
+                    now = time.monotonic()
+                    if self.chassis.get('gait') == 12290 and self.chassis.get('ready'):
+                        survey.points, survey.last_fix = [], None
+                        survey.observe(self.geo)
+                        survey.phase = 'running'
+                        self.heading_progress = (0., now)
+                    elif now-survey.started >= self.config['gait_switch_timeout_s']:
+                        raise ValueError('切换导航平地步态 12290 超时，未开始行走；请检查底盘状态')
+                    else:
+                        if (self.velocity[0] > self.config['stopped_linear_mps']
+                                or self.velocity[1] > self.config['stopped_angular_rps']):
+                            raise ValueError('切换步态期间机器人未保持静止，校准已停止')
+                        if forward_obstacle(self.scan, self.config['footprint_radius_m']):
+                            raise ValueError('前方 2 米内有障碍，未开始校准')
+                        if now-self.heading_gait_requested >= 1.:
+                            self.gait_pub.publish(UInt32(data=12290))
+                            self.heading_gait_requested = now
+                        self.command_pub.publish(output)
+                        return
+                stamp = (self.scan.header.stamp.sec, self.scan.header.stamp.nanosec)
+                stopped = (self.velocity[0] <= self.config['stopped_linear_mps']
+                           and self.velocity[1] <= self.config['stopped_angular_rps'])
+                output.linear.x = min(self.config['max_speed_mps'], survey.tick(
+                    self.geo, time.monotonic(), stopped, self.config['stop_hold_s'],
+                    forward_obstacle(self.scan, self.config['footprint_radius_m']), stamp))
+                distance, at = self.heading_progress
+                if survey.distance-distance >= .5:
+                    self.heading_progress = (survey.distance, time.monotonic())
+                elif time.monotonic()-at > self.config['controller_patience_s']:
+                    survey.fail('校准行走未取得进展，原配置保留')
+                    output = Twist()
+        except (ValueError, KeyError, TypeError) as error:
+            survey.fail(str(error))
+            output = Twist()
+        # Keep the existing independent command watchdog in the output chain.
+        self.command_pub.publish(output)
+        if survey.phase == 'saving' and not self.heading_save_started:
+            self.heading_save_started = True
+            threading.Thread(target=self.save_heading_survey, daemon=True).start()
+
+    def save_heading_survey(self):
+        from urllib.request import Request, urlopen
+        survey = self.heading_survey
+        try:
+            request = Request('http://127.0.0.1:19980/heading-calibration',
+                              data=json.dumps(survey.result).encode(),
+                              headers={'Content-Type':'application/json'}, method='POST')
+            with urlopen(request, timeout=5) as response:
+                saved = json.load(response)
+            if not saved.get('ok'):
+                raise ValueError(saved.get('error', '航向保存失败'))
+            with self.state_lock:
+                survey.result.update(saved=True, config_path=saved['path'])
+                survey.phase = 'succeeded'
+        except Exception as error:
+            with self.state_lock:
+                survey.fail('机器人已停止；校准保存失败：'+str(error))
 
     def controller_id(self):
         return "StairsFollowPath" if self.gait_schedule and self.gait_schedule.target == STAIRS else "FollowPath"
@@ -694,6 +822,8 @@ class OutdoorExecutor(Executor):
             "gait_switching_enabled": self.runtime.get("gait_switching_enabled", False),
             "local_avoidance_enabled": not self.owner or self.controller_id() == "FollowPath",
             "heading": g.get("heading"),
+            "heading_calibration": self.heading_survey.snapshot(),
+            "saved_heading_calibration": g.get('heading_calibration'),
             "rtk": g.get("rtk") if now-self.geo_at < c.get("localization_timeout_s", 3.0) else None,
             "chassis": {**self.chassis, "fresh": 0 <= now-self.chassis_at < t},
             "feedback": g.get("feedback"),
@@ -714,7 +844,10 @@ class OutdoorExecutor(Executor):
         }
 
     def submit(self, payload):
-        return submit(self, payload)
+        with self.state_lock:
+            if self.heading_survey.active:
+                raise ApiError(409, '请先结束航向校准')
+            return submit(self, payload)
 
     def set_active(self, active):
         with self.state_lock:
@@ -736,6 +869,7 @@ class OutdoorExecutor(Executor):
             and s["goal"]["x"] == p.x
             and s["goal"]["y"] == p.y
             and self.status(False)["ready"]
+            and not self.heading_survey.active
             and self.geo.get("grade") in ("fixed", "float")
             else GoalResponse.REJECT
         )

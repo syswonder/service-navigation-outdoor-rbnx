@@ -74,6 +74,7 @@ class Sensors(Node):
         self.geo.publish(String(data=json.dumps({'ready':True,'grade':'fixed','extrinsics':{'ready':True},
             'heading':{'ready':True},'coordinate_reference':{'frame_id':'map','axes':'east_north',
                 'origin_wgs84':ORIGIN,'map_offset_xy_m':[0.,0.],'antenna_xy_m':[0.,0.],
+                'reference_point':'base_link',
                 'map_id':'synthetic-field','version':'f'*16}})))
         self.chassis.publish(String(data=json.dumps({'ready':True,'state':17,'usage_mode':1,
             'gait':self.gait,'motion_feedback_age_s':0.,'usage_mode_age_s':0.,'gait_output_enabled':True})))

@@ -94,6 +94,26 @@ def test_unready_cannot_replace_running_execution():
     with pytest.raises(ValueError):
         submit(n, {**payload(), "request_id": "b" * 32})
     assert n.tasks.snapshot(a["task_id"])["state"] == "accepted"
+
+
+@pytest.mark.parametrize("reference_point", ["base_link", "gnss_antenna", None])
+def test_configured_antenna_offset_accepts_explicit_position_reference(reference_point):
+    n = node()
+    origin = {"latitude": 30., "longitude": 120.}
+    reference = {"frame_id": "map", "axes": "east_north", "origin_wgs84": origin,
+                 "map_offset_xy_m": [0., 0.], "antenna_xy_m": [-.11, 0.],
+                 "reference_point": reference_point, "map_id": "field", "version": "a"*16}
+    n.status = lambda *_: {"ready": True, "localization_grade": "fixed",
+                           "coordinate_reference": reference}
+    p = {**payload(), "map_id": "field", "version": "a"*16, "origin_wgs84": origin}
+    if reference_point in ("base_link", "gnss_antenna"):
+        assert submit(n, p)["state"] == "accepted"
+        assert reference["antenna_xy_m"] == [-.11, 0.]
+    else:
+        with pytest.raises(ValueError, match="coordinate references differ"):
+            submit(n, p)
+        assert not n.tasks.tasks
+
 def test_record_configuration_defaults_and_bounds():
     c = validate(cfg())
     assert c["record"]["enabled"] is True and c["record"]["dir"] == "records"

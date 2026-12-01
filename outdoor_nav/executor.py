@@ -619,15 +619,9 @@ class Executor(Node):
         self.leg_goal_tolerance_used = tolerance
 
     async def guided_path(self, guidance, window, position, task_id):
-        # Straight-road samples track progress, but forcing a path through each
-        # of them pulls the robot back to the reference line between obstacles.
-        sparse_window = tuple(
-            index for index in window if index in guidance.bends or index == window[-1]
-        )
-        path = await self.plan_guided_window(guidance, sparse_window, position, task_id)
-        if path is None and sparse_window != window:
-            path = await self.plan_guided_window(guidance, window, position, task_id)
-        return path
+        # Keep every station in the ordered window. Occupied stations are
+        # handled explicitly by the collision-aware planner below.
+        return await self.plan_guided_window(guidance, window, position, task_id)
 
     async def plan_guided_window(self, guidance, window, position, task_id):
         """Join sensor-costmap NavFn legs into one continuous controller path.
@@ -679,7 +673,10 @@ class Executor(Node):
             if usable and index < len(guidance.points) - 1:
                 end = leg[-1].pose.position
                 leg_tolerance = self.config.get("controller_goal_tolerance_m", .5)
-                inside_tolerance = leg_tolerance
+                # Dense stations can be closer than the controller's goal
+                # tolerance; reaching one still constitutes forward progress.
+                inside_tolerance = min(leg_tolerance, math.hypot(
+                    reference['x']-position['x'], reference['y']-position['y']) / 2)
                 if index in guidance.checkpoints:
                     # Accept the planner's own goal tolerance: demanding half the
                     # boundary tolerance rejected normal NavFn shortcuts and

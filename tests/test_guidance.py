@@ -50,12 +50,13 @@ def test_long_approach_keeps_short_horizon_and_entry_turn_without_expanding_rout
     finally:
         tracemalloc.stop()
     assert peak < 1024 * 1024
-    guidance.index = 4999999
+    entry_index = guidance.points.indices[1]
+    guidance.index = entry_index - 1
     position = {"x": -2.0, "y": 0.0}
     assert guidance.remaining_length(position) == 22.0
-    assert guidance.window(position)[0] == 5000000
-    assert guidance.points[5000000] == entry
-    assert 5000000 in guidance.bends
+    assert guidance.window(position)[0] == entry_index - 1
+    assert guidance.points[entry_index] == entry
+    assert entry_index in guidance.bends
     guidance.index = len(guidance.points) - 1
     assert guidance.final_leg and guidance.remaining_length(goal) == 0.0
 
@@ -145,17 +146,17 @@ def test_failed_occupied_bend_skips_only_after_next_path_succeeds():
             config={'sensor_timeout_s':1.}, path_client=S(send_goal_async=send),result=result,
             get_clock=lambda:S(now=lambda:S(nanoseconds=10_100_000_000,to_msg=lambda:None)))
         n.plan_guided_window = partial(scope['plan_guided_window'], n)
-        path=asyncio.run(scope['guided_path'](n,g,(1,),{**a,'yaw':0.},'task'))
+        bend_index=g.points.indices[1]
+        path=asyncio.run(scope['guided_path'](n,g,(bend_index,),{**a,'yaw':0.},'task'))
         return path,g,called
     path,g,called=run()
-    assert path is not None and called==[(2.,0.),(2.,2.)] and g.skipped=={1}
-    assert g.window(a)[0]==2
+    assert path is not None and called==[(2.,0.),(2.,.5)] and g.skipped=={4}
     for kwargs in ({'final':True},{'blocked_next':True},{'stale':True},{'no_hit':True}):
         path,g,called=run(**kwargs)
         assert path is None and not g.skipped
 
 
-def test_guided_path_bypasses_straight_samples_and_retries_when_needed():
+def test_guided_path_plans_through_each_half_metre_station():
     import asyncio
     from functools import partial
 
@@ -187,10 +188,8 @@ def test_guided_path_bypasses_straight_samples_and_retries_when_needed():
         node.plan_guided_window = partial(scope['plan_guided_window'], node)
         return asyncio.run(scope['guided_path'](node, guidance, (1, 2, 3), start, 'task'))
 
-    assert run(set()).poses[-1].pose.position.x == 6.
-    assert calls == [6.]
-    assert run({1, 4}).poses[-1].pose.position.x == 4.
-    assert calls == [6., 2., 4., 6.]
+    assert run(set()).poses[-1].pose.position.x == 1.5
+    assert calls == [.5, 1., 1.5]
     assert guidance.points[-1] == end
     assert not guidance.skipped
 
@@ -198,10 +197,10 @@ def test_guided_path_bypasses_straight_samples_and_retries_when_needed():
 def test_progress_advances_at_the_adjusted_station():
     start, goal = {'x': 0., 'y': 0.}, {'x': 6., 'y': 0.}
     guidance = RouteGuidance([], start, goal)
-    position = {'x': 1.75, 'y': 0.8}
+    position = {'x': .25, 'y': 0.8}
     assert guidance.window(position)[0] == 1
 
-    guidance.adjusted[1] = {'x': 2., 'y': 0.8}
+    guidance.adjusted[1] = {'x': .5, 'y': 0.8}
     assert guidance.window(position)[0] == 2
-    assert guidance.points[1] == {'x': 2., 'y': 0.}
+    assert guidance.points[1] == {'x': .5, 'y': 0.}
     assert guidance.points[-1] == goal

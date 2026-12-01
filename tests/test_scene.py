@@ -112,4 +112,6 @@ def test_installed_antenna_offset_matches_body_map_but_not_legacy_antenna_map(na
     nav.map_reference_point = 'gnss_antenna'
     assert not nav.status()['coordinate_reference_matches_map']
     assert not nav.status()['ready']
-    assert '历史姿态' in nav.status()['detail']
+    nav.execution.value['coordinate_reference']['reference_point'] = 'gnss_antenna'
+    assert nav.status()['coordinate_reference_matches_map']
+    assert nav.status()['ready']

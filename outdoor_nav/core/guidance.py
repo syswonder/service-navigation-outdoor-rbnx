@@ -193,13 +193,13 @@ def insert_checkpoints(reference, checkpoints):
 
 
 class SampledPolyline(Sequence):
-    """Two-metre route stations computed on demand from the retained corners."""
+    """Half-metre route stations computed on demand from the retained corners."""
 
     def __init__(self, corners):
         self.corners = corners
         self.indices = [0]
         for a, b in zip(corners, corners[1:]):
-            self.indices.append(self.indices[-1] + max(1, math.ceil(distance(a, b) / 2.0)))
+            self.indices.append(self.indices[-1] + max(1, math.ceil(distance(a, b) / 0.5)))
         self.remaining = [0.0] * len(corners)
         for i in range(len(corners) - 2, -1, -1):
             self.remaining[i] = distance(corners[i], corners[i + 1]) + self.remaining[i + 1]

@@ -122,7 +122,7 @@ def test_sensor_approach_is_validated_and_stairs_shift_with_its_length():
 def task_node():
     status = {"ready":True, "localization_grade":"float", "coordinate_reference":{
         "frame_id":"map", "axes":"east_north", "origin_wgs84":ORIGIN,
-        "map_offset_xy_m":[0.,0.], "antenna_xy_m":[0.,0.]}}
+        "map_offset_xy_m":[0.,0.], "antenna_xy_m":[0.,0.], "reference_point":"base_link"}}
     node = SimpleNamespace(tasks=TaskStore(),state_lock=threading.RLock(),
         config={"fixed_arrival_m":3.,"float_arrival_m":3.},
         runtime={"gait_switching_enabled":True},status=lambda *_:status)

@@ -48,11 +48,16 @@ def serve(backend, port=8765, host="127.0.0.1"):
                     if path in (
                         "/api/tasks",
                         "/api/activation",
+                        "/api/heading-calibration",
                     ):
                         size = int(self.headers.get("Content-Length", "0"))
                         if not 0 < size <= 2*1024*1024:
                             raise ApiError(400, "JSON request must be 1..2097152 bytes")
                         payload = json.loads(self.rfile.read(size))
+                        if path == '/api/heading-calibration':
+                            if not isinstance(payload, dict):
+                                raise ValueError('Expected an object')
+                            return self.respond(200, backend.calibration_request(payload))
                         if path == "/api/activation":
                             if not hasattr(backend, "set_active"):
                                 raise ApiError(404, "Activation is unavailable")

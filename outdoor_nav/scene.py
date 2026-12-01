@@ -10,7 +10,7 @@ import sys
 import tempfile
 import threading
 import time
-from urllib.request import urlopen
+from urllib.request import urlopen, Request
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from logging.handlers import RotatingFileHandler
@@ -129,7 +129,10 @@ class SceneNavigation:
         else:
             raise ValueError("请选择有效的底盘模式、步态或站起操作")
         with self.lock:
-            task = self.execution.status().get("task") or {}
+            current = self.execution.status()
+            if current.get('heading_calibration', {}).get('active'):
+                raise ValueError('请先停止航向校准，再操作底盘')
+            task = current.get("task") or {}
             if task.get("state") in ("accepted", "planning", "navigating", "replanning", "canceling"):
                 raise ValueError("请先取消导航，等待任务结束后再操作底盘")
             try:
@@ -141,6 +144,18 @@ class SceneNavigation:
                 raise ValueError("底盘操作超时，尚未确认切换成功") from error
             detail = (result.stdout + result.stderr).strip()
             return {"ok": result.returncode == 0, "detail": detail or "底盘未返回操作结果"}
+
+    def calibrate_heading(self, payload):
+        if not self.execution_enabled or not self.navigation_http_url:
+            raise ValueError('此部署未启用航向校准')
+        request = Request(self.navigation_http_url+'/api/heading-calibration',
+                          data=json.dumps(payload).encode(),
+                          headers={'Content-Type':'application/json'}, method='POST')
+        try:
+            with urlopen(request, timeout=4) as response:
+                return json.load(response)
+        except HTTPError as error:
+            raise ValueError(json.load(error).get('error', str(error))) from error
 
     def costmap(self, layer):
         if layer not in ('global', 'local'):
@@ -177,7 +192,10 @@ class SceneNavigation:
     def bind_map(self, snapshot):
         with self.lock:
             if self.execution_enabled:
-                task = self.execution.status().get("task") or {}
+                current = self.execution.status()
+                if current.get('heading_calibration', {}).get('active'):
+                    raise ValueError('请先停止航向校准，再切换地图')
+                task = current.get("task") or {}
                 if task.get("state") in ("accepted", "planning", "navigating", "replanning", "canceling"):
                     raise ValueError("Confirm navigation has stopped before binding another map")
             if self.localization:
@@ -193,9 +211,7 @@ class SceneNavigation:
         current = self.current_map
         antenna = (json.loads(self.localization.config_path.read_text()).get("antenna_xy_m", [0., 0.])
                    if self.localization else [0., 0.])
-        antenna_map = self.map_reference_point == "gnss_antenna" and any(antenna)
         matches = (
-            not antenna_map and
             current is not None and reference.get("frame_id") == "map"
             and reference.get("axes") == "east_north"
             and reference.get("origin_wgs84") == current["origin_wgs84"]
@@ -203,11 +219,9 @@ class SceneNavigation:
             and reference.get("version") == current["version"]
             and reference.get("map_offset_xy_m") == [0.0, 0.0]
             and reference.get("antenna_xy_m") == antenna
-            and reference.get("reference_point") == "base_link"
+            and reference.get("reference_point") == self.map_reference_point
         )
         value = {**value, "coordinate_reference_matches_map": matches}
-        if antenna_map:
-            value["detail"] = "当前地图记录的是天线轨迹；已配置天线偏移，需要按机器人中心重新采样或使用历史姿态迁移地图"
         if not self.execution_enabled:
             value["ready"] = False
             value["not_ready_reasons"] = [*value.get("not_ready_reasons", []), "scene_execution_disabled"]
