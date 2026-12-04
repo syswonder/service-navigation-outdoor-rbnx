@@ -76,10 +76,32 @@ class CloudHeightFilter(Node):
                 transform.transform.translation.y,
                 transform.transform.translation.z,
             ])[:, None]
-        near, far, ceiling = body_band(
-            self.near, self.far, self.ceiling, self.lidar_height
-        )
-        keep = filter_xyz(xyz[0], xyz[1], xyz[2], near, far, self.ramp, ceiling)
+        # Judge height above the ground in a gravity-aligned frame: the robot's
+        # own pitch/roll (e.g. standing on a step) must not turn the rising
+        # ground into an obstacle ahead. Falls back to the body frame when the
+        # map transform is unavailable.
+        try:
+            level = self.buffer.lookup_transform(
+                "map", "base_link", msg.header.stamp, timeout=Duration(seconds=0.05)
+            )
+        except Exception:
+            near, far, ceiling = body_band(
+                self.near, self.far, self.ceiling, self.lidar_height
+            )
+            keep = filter_xyz(xyz[0], xyz[1], xyz[2], near, far, self.ramp, ceiling)
+        else:
+            origin = np.array([
+                level.transform.translation.x,
+                level.transform.translation.y,
+                level.transform.translation.z,
+            ])[:, None]
+            points = rotation(level) @ xyz + origin
+            keep = filter_xyz(
+                points[0] - origin[0],
+                points[1] - origin[1],
+                points[2] - origin[2] + self.lidar_height,
+                self.near, self.far, self.ramp, self.ceiling,
+            )
         out = PointCloud2()
         out.header = msg.header
         out.header.frame_id = "base_link"

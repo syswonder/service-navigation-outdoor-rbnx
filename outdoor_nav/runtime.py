@@ -295,7 +295,8 @@ class OutdoorExecutor(Executor):
                 prepare_timeout_s=self.config.get("gait_prepare_timeout_s", 15.),
                 rotating=rotating,
                 flat_turn_station=(projection(guidance.points[turn],task['reference_path'])['offset_m']
-                                   if turn is not None else None))
+                                   if turn is not None else None),
+                hold_flat=turn is not None and guidance.index == turn)
             if command is not None:
                 self.gait_pub.publish(UInt32(data=command))
             self.tasks.update(task["task_id"], gait_status=status)

@@ -135,7 +135,7 @@ class GaitSchedule:
                 return FLAT if item["gait"] == "flat" else None
         return None
 
-    def tick(self, position, now, actual, feedback_age_s, eligible, stopped=False, timeout_s=5., prepare_timeout_s=15., rotating=False, flat_turn_station=None):
+    def tick(self, position, now, actual, feedback_age_s, eligible, stopped=False, timeout_s=5., prepare_timeout_s=15., rotating=False, flat_turn_station=None, hold_flat=False):
         station = self.route.update(position)
         desired = self.desired(station)
         # The chassis turns in place in the stairs gait as well (field check
@@ -150,8 +150,18 @@ class GaitSchedule:
                 boundary = after['start_m']
                 if (before['gait'] == 'flat' and after['gait'] == 'stairs'
                         and boundary-1. <= flat_turn_station <= boundary+self.route.checkpoint_tolerance
-                        and boundary-1. <= station <= flat_turn_station+self.route.checkpoint_tolerance):
+                        and boundary-1. <= station <= flat_turn_station+0.6):
                     target = FLAT
+                    break
+        # While a corner alignment is pending at the current station, keep the
+        # flat gait — but only at a stairs entry, never mid-flight: forcing
+        # flat while the robot still stands on the steps tilts the lidar into
+        # the ground and blocks the path ahead.
+        if hold_flat and target == STAIRS:
+            for start, end in self.stairs:
+                if start <= station < end:
+                    if station <= start + 0.6:
+                        target = FLAT
                     break
         if target != self.target:
             self.target, self.last_sent, self.attempts = target, -math.inf, 0

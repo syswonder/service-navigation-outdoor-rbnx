@@ -27,7 +27,7 @@ from unique_identifier_msgs.msg import UUID
 
 from .http import ApiError, serve
 from .core.guidance import (RouteGuidance, validate_point, free_via_point, observed_obstacle,
-                            leg_goal_tolerance)
+                            arrived_at_checkpoint, leg_goal_tolerance)
 from .core.tasks import TaskStore, TERMINAL, ProgressBudget
 from .core.scan_health import healthy_scan
 from rclpy.parameter import Parameter
@@ -838,8 +838,10 @@ class Executor(Node):
                 guidance.window(position)
                 turn = guidance.pending_turn()
                 if (turn is not None and guidance.index == turn
-                        and math.dist((position['x'],position['y']),
-                                      (guidance.points[turn]['x'],guidance.points[turn]['y'])) <= guidance.checkpoint_tolerance):
+                        and (math.dist((position['x'],position['y']),
+                                       (guidance.points[turn]['x'],guidance.points[turn]['y'])) <= guidance.checkpoint_tolerance
+                             or arrived_at_checkpoint(position, guidance.target(turn-1),
+                                                      guidance.points[turn], guidance.checkpoint_tolerance))):
                     self.stopping = True
                     self.execution_progress['phase'] = 'aligning'
                     self.tasks.update(task_id, reason="到达大转角，停车对准下一路段")
