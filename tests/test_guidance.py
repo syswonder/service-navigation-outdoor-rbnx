@@ -204,3 +204,46 @@ def test_progress_advances_at_the_adjusted_station():
     assert guidance.window(position)[0] == 2
     assert guidance.points[1] == {'x': .5, 'y': 0.}
     assert guidance.points[-1] == goal
+
+
+def test_boundary_leg_extends_past_the_checkpoint():
+    # Field replay: the campus route enters the stairs on a 0.34 m stub that
+    # ends exactly on the gait boundary; pure pursuit orbited it instead of
+    # crossing. The controller path must keep going through the boundary.
+    from outdoor_nav.core.guidance import through_checkpoints
+    points = [{"x": 9.17, "y": 10.33}, {"x": 8.99, "y": 10.22},
+              {"x": 7.99, "y": 10.22}, {"x": 6.99, "y": 10.22},
+              {"x": 3.65, "y": 10.27}]
+    position = {"x": 9.31, "y": 10.35}
+    indices = through_checkpoints(points, {1}, (1,), position)
+    assert indices[:2] == [1, 2]
+    assert len(indices) >= 3
+    last = points[indices[-1]]
+    assert math.hypot(last["x"] - position["x"], last["y"] - position["y"]) >= 3.0
+
+
+def test_ordinary_window_is_not_extended():
+    from outdoor_nav.core.guidance import through_checkpoints
+    points = [{"x": 0., "y": 0.}, {"x": 1., "y": 0.}, {"x": 2., "y": 0.}]
+    assert through_checkpoints(points, {2}, (0, 1), {"x": 0., "y": 0.}) == [0, 1]
+    # A checkpoint at the end of the route has nothing to extend into.
+    assert through_checkpoints(points, {2}, (2,), {"x": 2., "y": 0.}) == [2]
+
+
+def test_station_passes_a_gait_boundary_after_a_wide_stair_exit():
+    # Field case: the stairs gait cannot rotate, so the robot left the last
+    # step 0.76 m off the line and could never get back; a 0.5 m band pinned
+    # the station below the boundary and the schedule stayed in stairs forever.
+    from outdoor_nav.core.gait import RouteStation
+    reference = [{"x": 4.93, "y": 0.24}, {"x": 9.43, "y": 0.20}, {"x": 9.36, "y": 9.64}]
+    station = RouteStation(reference, checkpoints=[{"x": 9.43, "y": 0.20}])
+    boundary = station.offsets[1]
+    assert station.update({"x": 9.0, "y": 0.25}) < boundary
+    assert station.update({"x": 11.17, "y": 0.94}) > boundary
+
+
+def test_station_stays_behind_a_boundary_far_off_the_route():
+    from outdoor_nav.core.gait import RouteStation
+    reference = [{"x": 4.93, "y": 0.24}, {"x": 9.43, "y": 0.20}, {"x": 9.36, "y": 9.64}]
+    station = RouteStation(reference, checkpoints=[{"x": 9.43, "y": 0.20}])
+    assert station.update({"x": 11.17, "y": 2.4}) < station.offsets[1]

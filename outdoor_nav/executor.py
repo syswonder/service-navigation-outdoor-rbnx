@@ -4,6 +4,7 @@ import math
 import os
 import threading
 import time
+import traceback
 
 import numpy as np
 import rclpy
@@ -1118,7 +1119,9 @@ class Executor(Node):
         except Exception as error:
             reason = str(error)
             self.tasks.update(task_id, state="canceling", reason=reason)
-            self.get_logger().error(f"Task {task_id}: {reason}")
+            self.get_logger().error(
+                f"Task {task_id}: {reason}\n{traceback.format_exc()}"
+            )
         finally:
             if self.owner == task_id:
                 if self.clock_rewound:

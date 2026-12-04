@@ -40,7 +40,10 @@ def nodes(context):
     controllers["StairsFollowPath"] = {
         "plugin": "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController",
         "desired_linear_vel": min(.15, robot["max_speed_mps"]),
-        "lookahead_dist": .5, "min_lookahead_dist": .25, "max_lookahead_dist": .6,
+        # A 0.5 m carrot made the legged plant zig-zag up to 1 m either side of
+        # the stair line: one metre of lateral error is a 65 deg bearing, so the
+        # command saturated at 0.4 rad/s and the delayed response overshot.
+        "lookahead_dist": 1.0, "min_lookahead_dist": .4, "max_lookahead_dist": 1.2,
         "use_velocity_scaled_lookahead_dist": False,
         "rotate_to_heading_angular_vel": min(.2, robot["max_angular_speed_rps"]),
         # Stairs gait barely responds to in-place rotation, so never rotate in

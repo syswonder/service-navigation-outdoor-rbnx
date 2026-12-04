@@ -33,7 +33,7 @@ from .configuration import load_runtime
 from .recorder import Recorder
 from .core.scan_health import acquisition_time, acquisition_monotonic, healthy_scan
 from .core.gait import GaitSchedule, STAIRS, chassis_prepared
-from .core.guidance import projection
+from .core.guidance import projection, through_checkpoints
 from .core.scan_gate import stairs_obstacle_off
 from std_srvs.srv import Empty
 from .core.tasks import TaskStore, TERMINAL
@@ -955,7 +955,8 @@ class OutdoorExecutor(Executor):
         path = NavPath()
         path.header.frame_id = "map"
         path.header.stamp = self.get_clock().now().to_msg()
-        vertices = [position, *(guidance.points[i] for i in window)]
+        indices = through_checkpoints(guidance.points, guidance.checkpoints, window, position)
+        vertices = [position, *(guidance.points[i] for i in indices)]
         points = [position]
         for a, b in zip(vertices, vertices[1:]):
             steps = max(1, math.ceil(math.hypot(b['x']-a['x'], b['y']-a['y'])/.1))

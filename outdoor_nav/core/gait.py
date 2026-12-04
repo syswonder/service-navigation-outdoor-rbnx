@@ -75,7 +75,7 @@ class RouteStation:
             boundary = self.index + 1
             if boundary in self.checkpoints and boundary not in self.passed:
                 if not arrived_at_checkpoint(
-                    point, a, b, self.checkpoint_tolerance
+                    point, a, b, self.checkpoint_tolerance, 1.5
                 ):
                     break
                 self.passed.add(boundary)

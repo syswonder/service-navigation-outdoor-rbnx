@@ -141,14 +141,37 @@ def gait_boundary_points(reference, intervals):
     return points
 
 
-def arrived_at_checkpoint(position, previous, checkpoint, tolerance):
+def through_checkpoints(points, checkpoints, window, position, reach_m=3.0):
+    """Extend a controller path past a gait boundary it would otherwise stop on.
+
+    A leg that ends exactly on a boundary can be shorter than the robot's
+    turning circle. Pure pursuit then circles the boundary point instead of
+    crossing it: on the campus stairs the robot orbited the stair entry at the
+    0.4 rad/s limit until it drifted off the steps. The gait schedule switches
+    by measured station, so the controller path may run through the boundary.
+    """
+    indices = list(window)
+    if not indices or indices[-1] not in checkpoints:
+        return indices
+    while indices[-1] + 1 < len(points) and indices[-1] + 1 not in checkpoints:
+        indices.append(indices[-1] + 1)
+        point = points[indices[-1]]
+        if math.hypot(point["x"] - position["x"], point["y"] - position["y"]) >= reach_m:
+            break
+    return indices
+
+
+def arrived_at_checkpoint(position, previous, checkpoint, tolerance, lateral_m=0.5):
     """The boundary counts as reached when the robot is on it or already past it.
 
     A gait boundary is a line across the route, not a spot: once the robot has
-    crossed it (within half a metre laterally) it must be able to advance even
-    if the exact station point was never touched. Otherwise a replan that
-    restarts the schedule behind the robot re-requests the previous gait while
-    the chassis already switched, and confirmation never matches.
+    crossed it (within ``lateral_m`` of it) it must be able to advance even if
+    the exact station point was never touched. Otherwise a replan that restarts
+    the schedule behind the robot re-requests the previous gait while the
+    chassis already switched, and confirmation never matches. The gait schedule
+    allows a wider lateral band: the stairs gait cannot rotate in place, so a
+    robot that overshoots at a stair exit never gets back on the line and stays
+    in the stairs gait forever.
     """
     if distance(position, checkpoint) <= tolerance:
         return True
@@ -157,7 +180,7 @@ def arrived_at_checkpoint(position, previous, checkpoint, tolerance):
     if not length:
         return False
     px, py = position["x"] - checkpoint["x"], position["y"] - checkpoint["y"]
-    return px * dx + py * dy >= 0 and abs(px * dy - py * dx) / length <= 0.5
+    return px * dx + py * dy >= 0 and abs(px * dy - py * dx) / length <= lateral_m
 
 
 def leg_goal_tolerance(ends_at_checkpoint, configured, boundary_tolerance):
