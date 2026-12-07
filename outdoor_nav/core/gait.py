@@ -3,8 +3,7 @@
 from copy import deepcopy
 import math
 
-from .guidance import (arrived_at_checkpoint, distance, projection, entered_next_segment,
-                        gait_boundary_points, insert_checkpoints)
+from .guidance import distance, projection, gait_boundary_points, insert_checkpoints
 
 FLAT = 0x3002
 STAIRS = 0x3003
@@ -52,56 +51,86 @@ def validate_intervals(reference, intervals):
 
 
 class RouteStation:
-    def __init__(self, reference, checkpoints=(), checkpoint_tolerance=.25):
+    """Reversible route projection; an implausible jump needs fresh confirmation."""
+
+    def __init__(self, reference, checkpoints=(),
+                 max_speed=math.inf, position_slack=1., confirm_s=1.):
         reference = insert_checkpoints(reference, checkpoints)
-        self.checkpoint_tolerance = checkpoint_tolerance
         self.points = [reference[0]]
         for point in reference[1:]:
             if distance(self.points[-1], point) > 1e-6:
                 self.points.append(point)
-        self.offsets = [0.0]
+        self.offsets = [0.]
         for a, b in zip(self.points, self.points[1:]):
             self.offsets.append(self.offsets[-1] + distance(a, b))
-        self.index, self.station = 0, 0.0
-        self.checkpoints = {i for i, point in enumerate(self.points)
-                            if any(distance(point, p) < 1e-6 for p in checkpoints)}
-        self.passed = set()
+        self.index, self.station, self.high_water = 0, 0., 0.
+        self.ready, self.revision = True, 0
+        self.max_speed, self.position_slack, self.confirm_s = max_speed, position_slack, confirm_s
+        self.previous = self.last_time = self.last_stamp = None
+        self.pending = None
 
-    def update(self, point):
+    def update(self, point, now=None):
+        stamp = point.get('stamp_s')
+        if stamp is not None and stamp == self.last_stamp:
+            return self.station
+        self.last_stamp = stamp
         if len(self.points) < 2:
-            return 0.0
-        while self.index + 2 < len(self.points):
-            a, b, c = self.points[self.index:self.index + 3]
-            boundary = self.index + 1
-            if boundary in self.checkpoints and boundary not in self.passed:
-                if not arrived_at_checkpoint(
-                    point, a, b, self.checkpoint_tolerance, 1.5
-                ):
-                    break
-                self.passed.add(boundary)
-                self.index += 1
-                continue
-            dx, dy = b["x"] - a["x"], b["y"] - a["y"]
-            px, py = point["x"] - b["x"], point["y"] - b["y"]
-            crossed = px * dx + py * dy >= 0
-            lateral = abs(px * dy - py * dx) / math.hypot(dx, dy)
-            turning = entered_next_segment(point, a, b, c)
-            if not ((crossed and lateral <= 1.5) or turning):
-                break
-            self.index += 1
-        current = projection(point, self.points[self.index:self.index + 2])
-        station = self.offsets[self.index] + current["offset_m"]
-        boundary = self.index + 1
-        if boundary in self.checkpoints and boundary not in self.passed:
-            station = min(station, self.offsets[boundary]-1e-6)
-        self.station = max(self.station, station)
-        return self.station
+            return 0.
+        candidates = []
+        for i, (a, b) in enumerate(zip(self.points, self.points[1:])):
+            hit = projection(point, [a, b])
+            candidates.append((hit['distance_m'], self.offsets[i]+hit['offset_m'], i))
+        nearest = min(d for d, _, _ in candidates)
+        # At crossings use continuity only as a tie-break, never as a forward latch.
+        best = min((c for c in candidates if c[0] <= nearest+1e-6),
+                   key=lambda c: abs(c[1]-self.station))
+        moved = distance(point, self.previous) if self.previous is not None else 0.
+        local = candidates[self.index]
+        if (abs(best[2]-self.index) > 1 and local[0] <= nearest+self.position_slack
+                and abs(best[1]-self.station) > moved+self.position_slack):
+            best = local
+        if (self.previous is not None and best[2] == self.index+1 and
+                self.offsets[self.index] < local[1] < self.offsets[self.index+1] and
+                local[0] <= self.position_slack and best[1]-self.offsets[best[2]] <= self.position_slack):
+            # On the inside of a bend both projections are plausible. Keep the
+            # incoming leg until it ends or the pose clearly follows the exit.
+            best = local
+        _, station, index = best
+        elapsed = max(0., now-self.last_time) if now is not None and self.last_time is not None else None
+        jumped = (self.previous is not None and abs(index-self.index) > 1 and
+                  abs(station-self.station) > moved+self.position_slack)
+        if self.previous is not None and elapsed is not None:
+            jumped |= moved > self.max_speed*elapsed+self.position_slack
+        if self.pending is not None and distance(point,self.pending[1]) <= self.position_slack:
+            jumped = True
+        if jumped:
+            clock = now if now is not None else 0.
+            if (self.pending is None or
+                    distance(point, self.pending[1]) > self.position_slack):
+                self.pending = (clock, dict(point))
+            ambiguous = any(abs(s-station) > self.position_slack and d <= nearest+.05
+                            for d,s,_ in candidates)
+            if now is None or ambiguous or clock-self.pending[0] < self.confirm_s:
+                self.ready = False
+                return self.station
+            self.revision += 1
+            self.high_water = station
+        elif station < self.high_water-self.position_slack:
+            self.revision += 1
+            self.high_water = station
+        self.high_water = max(self.high_water, station)
+        self.pending = None
+        self.ready = True
+        self.index, self.station = index, station
+        self.previous, self.last_time = dict(point), now
+        return station
 
 
 class GaitSchedule:
-    def __init__(self, reference, intervals, checkpoint_tolerance=.25):
+    def __init__(self, reference, intervals, checkpoint_tolerance=.25, **tracking):
+        self.turn_tolerance = checkpoint_tolerance
         self.intervals = validate_intervals(reference, intervals)
-        self.route = RouteStation(reference, gait_boundary_points(reference, self.intervals), checkpoint_tolerance)
+        self.route = RouteStation(reference, gait_boundary_points(reference, self.intervals), **tracking)
         self.stairs = []
         total = route_length(reference)
         for interval in self.intervals:
@@ -136,7 +165,14 @@ class GaitSchedule:
         return None
 
     def tick(self, position, now, actual, feedback_age_s, eligible, stopped=False, timeout_s=5., prepare_timeout_s=15., rotating=False, flat_turn_station=None, hold_flat=False):
-        station = self.route.update(position)
+        station = self.route.update(position, now)
+        if not self.route.ready:
+            self.switch_started = self.prepare_started = None
+            return None, dict(automatic=True, target_code=self.target, actual_code=actual,
+                             confirmed=False, feedback_fresh=False, attempts=self.attempts,
+                             route_progress_m=station, reason='route_position_unconfirmed',
+                             failed=False, motion_allowed=False, local_avoidance_enabled=self.target != STAIRS,
+                             rotation_hold=False)
         desired = self.desired(station)
         # The chassis turns in place in the stairs gait as well (field check
         # with the remote), so a rotation command must not trade the gait. The
@@ -149,7 +185,7 @@ class GaitSchedule:
             for before, after in zip(self.intervals,self.intervals[1:]):
                 boundary = after['start_m']
                 if (before['gait'] == 'flat' and after['gait'] == 'stairs'
-                        and boundary-1. <= flat_turn_station <= boundary+self.route.checkpoint_tolerance
+                        and boundary-1. <= flat_turn_station <= boundary+self.turn_tolerance
                         and boundary-1. <= station <= flat_turn_station+0.6):
                     target = FLAT
                     break

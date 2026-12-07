@@ -427,6 +427,7 @@ class Executor(Node):
 
     async def align_to_heading(self, target, task_id):
         """Hold zero translation until aligned; cancellation and readiness still gate output."""
+        revision = getattr(self, 'handled_route_revision', 0)
         tolerance = self.config.get("align_yaw_tolerance_rad", math.radians(10))
         min_w = self.config.get("min_angular_speed_rps", 0.1)
         max_w = self.config.get("max_angular_speed_rps", 0.4)
@@ -439,6 +440,8 @@ class Executor(Node):
                 if self.interrupted(task_id):
                     raise InterruptedError("Task canceled while aligning")
                 position = await self.wait_for_ready_pose(task_id)
+                if revision != getattr(self, 'handled_route_revision', 0):
+                    return False
                 diff = math.atan2(math.sin(target-position['yaw']), math.cos(target-position['yaw']))
                 if abs(diff) <= tolerance:
                     return
@@ -802,6 +805,7 @@ class Executor(Node):
                 turn_degrees=self.config.get('corner_turn_degrees',55.),
                 turn_support_m=self.config.get('corner_support_m',.8))
             self.turn_guidance = guidance
+            self.handled_route_revision = 0
             self.tasks.update(task_id, state="planning")
             position = await self.wait_for_ready_pose(task_id)
             # Preview and execution use exactly the same road-preference policy.
@@ -822,12 +826,12 @@ class Executor(Node):
             )
             started_sim = self.get_clock().now().nanoseconds / 1e9
             controller_used = None
-            recovery_used = (getattr(self, "handled_recovery", 0), getattr(self, "handled_epoch", None))
+            recovery_used = (getattr(self, "handled_recovery", 0), getattr(self, "handled_epoch", None), getattr(self, "handled_route_revision", 0))
             while True:
                 if self.interrupted(task_id):
                     raise InterruptedError("Task canceled or superseded")
                 position = await self.wait_for_ready_pose(task_id)
-                recovery = (getattr(self, "handled_recovery", 0), getattr(self, "handled_epoch", None))
+                recovery = (getattr(self, "handled_recovery", 0), getattr(self, "handled_epoch", None), getattr(self, "handled_route_revision", 0))
                 if recovery != recovery_used:
                     current_points, follow_result, sent_window = [], None, None
                     self.execution_progress['path'] = []
@@ -836,11 +840,16 @@ class Executor(Node):
                     budget = ProgressBudget(planner_patience_s=policy.get("planner_patience_s", 0.0),
                                             controller_patience_s=policy.get("controller_patience_s", 20.0))
                     recovery_used = recovery
+                schedule = getattr(self, 'gait_schedule', None)
+                if schedule is not None:
+                    guidance.sync_route(schedule.route)
                 guidance.window(position)
                 turn = guidance.pending_turn()
                 if (turn is not None and guidance.index == turn
                         and (math.dist((position['x'],position['y']),
                                        (guidance.points[turn]['x'],guidance.points[turn]['y'])) <= guidance.checkpoint_tolerance
+                             or (guidance.matched_station is not None and guidance.matched_station >=
+                                 guidance.source_stations[guidance.points.indices.index(turn)])
                              or arrived_at_checkpoint(position, guidance.target(turn-1),
                                                       guidance.points[turn], guidance.checkpoint_tolerance))):
                     self.stopping = True
@@ -848,7 +857,8 @@ class Executor(Node):
                     self.tasks.update(task_id, reason="到达大转角，停车对准下一路段")
                     if not await self.release_controller(follow_requests,follow_results) or not await self.confirm_stop():
                         raise RuntimeError("Cannot confirm stop before corner alignment")
-                    await self.align_to_heading(guidance.turns[turn],task_id)
+                    if await self.align_to_heading(guidance.turns[turn],task_id) is False:
+                        continue
                     if not await self.confirm_stop():
                         raise RuntimeError("Cannot confirm stop after corner alignment")
                     guidance.complete_turn(turn)
@@ -917,7 +927,7 @@ class Executor(Node):
                     if not self.status(False)["ready"]:
                         raise RuntimeError("Localization or sensors lost at arrival")
                     stopped_pose = await self.wait_for_ready_pose(task_id)
-                    if self.hardware and (getattr(self, "handled_recovery", 0), getattr(self, "handled_epoch", None)) != recovery_used:
+                    if self.hardware and (getattr(self, "handled_recovery", 0), getattr(self, "handled_epoch", None), getattr(self, "handled_route_revision", 0)) != recovery_used:
                         continue
                     remaining = math.dist(
                         (stopped_pose["x"], stopped_pose["y"]),
@@ -1041,6 +1051,8 @@ class Executor(Node):
                     command.goal_checker_id = "goal_checker"
                     if self.hardware and (self.geo.get("fusion") or {}).get("recovery_id", 0) != getattr(self, "handled_recovery", 0):
                         continue
+                    if getattr(self, 'handled_route_revision', 0) != recovery_used[-1]:
+                        continue
                     pending = self.follow_client.send_goal_async(command)
                     follow_requests.append(pending)
 
@@ -1106,6 +1118,11 @@ class Executor(Node):
                         )
                     recovery_reset = False
                     self.stopping = False
+                    if getattr(self, 'handled_route_revision', 0) != recovery_used[-1]:
+                        self.stopping = True
+                        if not await self.release_controller(follow_requests, follow_results):
+                            raise RuntimeError("Cannot release superseded route")
+                        continue
                     self.active_controller = controller_id
                     self.path_pub.publish(path)
                 await self.pause(0.1)

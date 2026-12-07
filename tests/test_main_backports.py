@@ -30,12 +30,12 @@ def test_straight_gait_boundary_survives_simplification_and_window():
     assert end in g.checkpoints
 
 
-def test_gait_progress_does_not_skip_an_unvisited_boundary():
+def test_gait_progress_follows_the_matching_leg_in_either_direction():
     g=GaitSchedule(REF,INT)
     g.route.update({'x':2.6,'y':.7})
-    assert g.route.index == 0 and g.route.station < 3.
+    assert g.route.index == 1 and g.route.station > 3.
     g.route.update({'x':2.9,'y':.05})
-    assert g.route.index == 1
+    assert g.route.index == 0 and g.route.station < 3.
 
 
 def test_late_lidar_receipt_keeps_its_original_age():

@@ -242,8 +242,8 @@ def test_station_passes_a_gait_boundary_after_a_wide_stair_exit():
     assert station.update({"x": 11.17, "y": 0.94}) > boundary
 
 
-def test_station_stays_behind_a_boundary_far_off_the_route():
+def test_station_uses_next_leg_without_hitting_the_boundary():
     from outdoor_nav.core.gait import RouteStation
     reference = [{"x": 4.93, "y": 0.24}, {"x": 9.43, "y": 0.20}, {"x": 9.36, "y": 9.64}]
     station = RouteStation(reference, checkpoints=[{"x": 9.43, "y": 0.20}])
-    assert station.update({"x": 11.17, "y": 2.4}) < station.offsets[1]
+    assert station.update({"x": 11.17, "y": 2.4}) > station.offsets[1]

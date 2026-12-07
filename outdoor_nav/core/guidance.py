@@ -1,5 +1,5 @@
 import math
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 
 
@@ -286,6 +286,13 @@ class RouteGuidance:
                 middle = a + 1 + offset
                 keep.add(middle)
                 pending.extend(((a, middle), (middle, b)))
+        offsets = [0.]
+        for a, b in zip(points, points[1:]):
+            offsets.append(offsets[-1]+distance(a, b))
+        approach = distance(start, reference[0]) if reference else 0.
+        self.source_stations = [offsets[i]-approach for i in sorted(keep)]
+        self.route_revision = None
+        self.matched_station = None
         corners = [points[i] for i in sorted(keep)]
         self.points = SampledPolyline(corners)
         self.bends = set(self.points.indices[1:])
@@ -324,6 +331,32 @@ class RouteGuidance:
                         and difference(outgoing,local_out) <= 25):
                     self.turns[self.points.indices[i]] = outgoing
         self.checkpoints.update(self.turns)
+
+    def sync_route(self, route):
+        """Use the gait scheduler's location, including confirmed backwards relocation."""
+        if not route.ready or len(self.source_stations) < 2:
+            return
+        station = route.station
+        end = min(len(self.source_stations)-1, max(1, bisect_right(self.source_stations, station)))
+        a, b = self.source_stations[end-1:end+1]
+        fraction = min(1., max(0., (station-a)/(b-a))) if b > a else 1.
+        low, high = self.points.indices[end-1:end+1]
+        index = min(len(self.points)-1, low+int(fraction*(high-low))+1)
+        relocated = route.revision != self.route_revision
+        if relocated:
+            self.completed_turns = {i for i in self.turns
+                                    if self.source_stations[self.points.indices.index(i)] < station-self.checkpoint_tolerance}
+            self.skipped.clear()
+            self.adjusted.clear()
+        else:
+            # Rearm only after returning to the incoming leg, not on boundary jitter.
+            self.completed_turns = {i for i in self.completed_turns
+                                    if station >= self.source_stations[self.points.indices.index(i)]-.8}
+        self.route_revision = route.revision
+        self.matched_station = station
+        turn = self.pending_turn()
+        if relocated:
+            self.index = min(index, turn) if turn is not None else index
 
     def pending_turn(self):
         return next((i for i in self.turns if i not in self.completed_turns), None)
@@ -373,6 +406,12 @@ class RouteGuidance:
                 self.index += 1
                 continue
             if self.index in self.checkpoints:
+                if self.matched_station is not None and self.index not in self.turns:
+                    station = self.source_stations[self.points.indices.index(self.index)]
+                    if self.matched_station < station:
+                        break
+                    self.index += 1
+                    continue
                 if not arrived_at_checkpoint(
                     position, self.target(self.index - 1), self.points[self.index],
                     self.checkpoint_tolerance,

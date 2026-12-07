@@ -32,6 +32,7 @@ from .localization_policy import correction_pending
 from .configuration import load_runtime
 from .recorder import Recorder
 from .core.scan_health import acquisition_time, acquisition_monotonic, healthy_scan
+from .core.straighten import straighten
 from .core.gait import GaitSchedule, STAIRS, chassis_prepared
 from .core.guidance import projection, through_checkpoints
 from .core.scan_gate import stairs_obstacle_off
@@ -174,7 +175,6 @@ class OutdoorExecutor(Executor):
             (1.0, self.poll_lifecycle),
             (1.0, self.recover_stop),
             (0.1, self.check_stationary),
-            (0.1, self.gait_tick),
             (0.1, self.scan_gate_tick),
             (1.0 / max(1.0, self.record.get("state_hz", 10.0)), self.record_tick),
         ):
@@ -265,7 +265,11 @@ class OutdoorExecutor(Executor):
                 self.gait_logged = self.gait_requested_at = None
                 return
             if self.gait_task != task["task_id"]:
-                self.gait_schedule = GaitSchedule(task["reference_path"], task["intervals"], self.config.get("gait_boundary_tolerance_m", .25))
+                self.gait_schedule = GaitSchedule(task["reference_path"], task["intervals"],
+                    self.config.get("gait_boundary_tolerance_m", .25),
+                    max_speed=self.config.get("max_speed_mps", .4),
+                    position_slack=self.config.get("fixed_arrival_m", 1.),
+                    confirm_s=self.config.get("stop_hold_s", 1.))
                 self.gait_task = task["task_id"]
             position = self.pose()
             if position is None or not 0 <= position["age_s"] < self.config.get("pose_timeout_s", 3.0):
@@ -277,6 +281,8 @@ class OutdoorExecutor(Executor):
             mode_age = mode_age if type(mode_age) in (float, int) else math.inf
             received_age = now - self.chassis_at
             health = self.status(False)["health"]
+            if not health.get('localization') or not health.get('tf', True):
+                return
             eligible = (all(v for k, v in health.items() if k != "chassis")
                         and chassis_prepared(body, received_age))
             # Ordinary controller rotation does not change gait. Planned corners
@@ -285,7 +291,13 @@ class OutdoorExecutor(Executor):
             rotating = (0 <= now - self.raw_received < self.config.get("command_timeout_s", 0.5)
                         and abs(raw.linear.x) < 0.02 and abs(raw.angular.z) > 0.02)
             guidance = getattr(self, 'turn_guidance', None)
+            route = self.gait_schedule.route
+            route.update(position, now)
             turn = guidance.pending_turn() if guidance is not None else None
+            if guidance is not None and guidance.route_revision != route.revision:
+                turn = next((i for i in guidance.turns if
+                    guidance.source_stations[guidance.points.indices.index(i)] >=
+                    route.station-guidance.checkpoint_tolerance), None)
             command, status = self.gait_schedule.tick(
                 position, now, body.get("gait"), max(motion_age, received_age), eligible,
                 stopped=(self.stationary_since is not None
@@ -294,7 +306,7 @@ class OutdoorExecutor(Executor):
                 timeout_s=self.config["gait_switch_timeout_s"],
                 prepare_timeout_s=self.config.get("gait_prepare_timeout_s", 15.),
                 rotating=rotating,
-                flat_turn_station=(projection(guidance.points[turn],task['reference_path'])['offset_m']
+                flat_turn_station=(guidance.source_stations[guidance.points.indices.index(turn)]
                                    if turn is not None else None),
                 hold_flat=turn is not None and guidance.index == turn)
             if command is not None:
@@ -344,7 +356,9 @@ class OutdoorExecutor(Executor):
                               getattr(self, "handled_epoch", None)):
             self.command_pub.publish(Twist())
             return
-        return super().safety_tick()
+        with self.state_lock:
+            self.gait_tick()
+            return super().safety_tick()
 
     def calibration_request(self, payload):
         with self.state_lock:
@@ -480,7 +494,9 @@ class OutdoorExecutor(Executor):
                 and now-self.chassis_at < 1.
                 and type(age) in (float, int) and 0 <= age < 1.
                 and self.chassis.get("gait") == state.get("target_code")
-                and getattr(self, "active_controller", None) == self.controller_id())
+                and getattr(self, "active_controller", None) == self.controller_id()
+                and (self.gait_schedule is None or
+                     self.gait_schedule.route.revision == getattr(self, "handled_route_revision", 0)))
 
     async def synchronize_localization(self, task_id):
         recovery = (self.geo.get("fusion") or {}).get("recovery_id", 0)
@@ -509,6 +525,17 @@ class OutdoorExecutor(Executor):
                 was_stopping = True
                 continue
             self.gait_tick()
+            route = self.gait_schedule.route if self.gait_schedule else None
+            revision = route.revision if route else 0
+            if revision != getattr(self, 'handled_route_revision', 0):
+                self.stopping = True
+                self.command_pub.publish(Twist())
+                if not await self.release_controller(self.active_follow_requests, self.active_follow_results):
+                    raise RuntimeError("Cannot release controller after route relocation")
+                if not await self.confirm_stop():
+                    raise RuntimeError("Cannot confirm stop after route relocation")
+                self.active_controller = None
+                self.handled_route_revision = revision
             task = self.tasks.snapshot(task_id, include_paths=False)
             gait = task.get("gait_status") or {}
             if gait.get("failed"):
@@ -938,6 +965,9 @@ class OutdoorExecutor(Executor):
     async def guided_path(self, guidance, window, position, task_id):
         if self.controller_id() != "StairsFollowPath":
             path = await super().guided_path(guidance, window, position, task_id)
+            if path is not None and path.header.frame_id == 'map':
+                straighten(path.poses, self.global_map, self.config['footprint_radius_m'],
+                           self.get_clock().now().nanoseconds / 1e9, self.config['sensor_timeout_s'])
         else:
             path = self.stairs_path(guidance, window, position)
         goal = self.tasks.snapshot(task_id)["goal"]

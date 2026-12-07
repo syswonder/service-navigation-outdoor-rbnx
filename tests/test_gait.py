@@ -91,16 +91,16 @@ def test_nearby_stairs_merge_and_parallel_road_does_not_skip_progress():
     assert tick(schedule,4.5,actual=STAIRS)[1]["target_code"] == STAIRS
     route = RouteStation([{"x":0.,"y":0.},{"x":20.,"y":0.},{"x":20.,"y":1.},{"x":0.,"y":1.}])
     assert route.update({"x":5.,"y":1.}) == 5.
-    assert route.update({"x":4.,"y":0.}) == 5.
+    assert route.update({"x":4.,"y":0.}) == 4.
 
 
 def test_rounded_corner_advances_without_skipping_to_a_distant_parallel_road():
     route = RouteStation([{"x": 0., "y": 0.}, {"x": 3., "y": 0.},
                           {"x": 3., "y": 2.}, {"x": 6., "y": 2.}])
     route.update({"x": 2.8, "y": 0.})
-    assert route.update({"x": 2.85, "y": 0.4}) == pytest.approx(3.4)
+    assert route.update({"x": 2.85, "y": 0.4}) == pytest.approx(2.85)
     route.update({"x": 3., "y": 1.8})
-    assert route.update({"x": 3.4, "y": 1.85}) == pytest.approx(5.4)
+    assert route.update({"x": 3.4, "y": 1.85}) == pytest.approx(4.85)
     assert route.update({"x": 5., "y": 2.}) == pytest.approx(7.)
 
 
