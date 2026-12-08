@@ -76,13 +76,13 @@ class AtlasLocalization:
                     "map_version": snapshot["version"], "require_map_reference": True}
         unchanged = all(config.get(k) == v for k, v in expected.items())
         config.update(expected)
-        contract = "robonix/service/localization/driver"
+        contract = "robonix/lifecycle/driver"
         found = ATLAS.find_unique_capability(contract_id=contract, provider_id=self.provider_id, transport="grpc")
         ref = ATLAS.connect_capability(consumer_id="outdoor_scene", provider_id=found.provider_id,
                                       contract_id=contract, transport="grpc")
         try:
             with grpc.insecure_channel(ref.endpoint, options=[('grpc.enable_http_proxy', 0)]) as channel:
-                driver = contracts.RobonixServiceLocalizationDriverStub(channel)
+                driver = contracts.RobonixLifecycleDriverStub(channel)
                 for command in ((0, 1) if unchanged else (2, 0, 1)):
                     response = driver.Driver(lifecycle_pb2.Driver_Request(
                         command=command, config_json=json.dumps(config) if command == 0 else '{}'), timeout=25)

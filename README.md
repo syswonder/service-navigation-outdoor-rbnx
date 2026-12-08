@@ -24,7 +24,7 @@
 ## 仓库结构
 
 - `package_manifest.yaml`、`package_manifest.jetson-native.yaml`：标准 service 包入口。
-- `capabilities/`：包内参考路线、状态、取消、停车和代价图契约；Driver 显式声明命名空间生命周期契约，兼容参考服务使用的 SDK，不再并列声明第二种 Driver。
+- 参考路线、状态、取消、停车和代价图使用 Robonix 的中央室外导航契约。生命周期使用共享 Driver。
 - `config.spec`、`config/`：部署配置、原 DWB/NavFn 参数基线与部署条目示例。
 - `outdoor_nav/atlas_bridge.py`：Atlas 依赖发现，Driver 生命周期，gRPC/MCP 能力。
 - `outdoor_nav/runtime.py`、`executor.py`：唯一执行 owner、滚动窗口、停车确认和状态。
