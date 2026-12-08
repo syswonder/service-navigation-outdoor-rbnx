@@ -68,7 +68,7 @@ def test_real_sdk_driver_and_rpc_mcp_wire(monkeypatch):
         on_activate=bridge.activate,
         on_deactivate=bridge.deactivate,
         on_shutdown=bridge.shutdown,
-        requested_contract_id="robonix/service/navigation_outdoor/driver",
+        requested_contract_id="robonix/lifecycle/driver",
     )
     assert lifecycle is not None
     lifecycle[1](lifecycle[0], server)
@@ -81,7 +81,7 @@ def test_real_sdk_driver_and_rpc_mcp_wire(monkeypatch):
     server.start()
     channel = grpc.insecure_channel(f"127.0.0.1:{port}")
     try:
-        driver = rpc.RobonixServiceNavigationOutdoorDriverStub(channel)
+        driver = rpc.RobonixLifecycleDriverStub(channel)
         config = {
             "params_file": str(ROOT / "config/nav2_params.example.yml"),
             "topic_remap": {
