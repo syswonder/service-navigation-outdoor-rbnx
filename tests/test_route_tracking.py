@@ -1,3 +1,4 @@
+import math
 from types import SimpleNamespace as S
 
 import pytest
@@ -101,3 +102,42 @@ def test_relocation_releases_controller_before_accepting_new_position():
         assert asyncio.run(n.wait_for_ready_pose('task'))==p(1,0)
     n.release_controller.assert_awaited_once_with(['old'],{}); n.confirm_stop.assert_awaited_once()
     assert n.handled_route_revision==2 and n.active_controller is None
+
+
+def test_straight_run_uses_one_planner_query():
+    import asyncio, ast
+    from pathlib import Path as File
+    from outdoor_nav.core.guidance import RouteGuidance, validate_point, free_via_point, observed_obstacle
+    from outdoor_nav.core.scan_health import healthy_scan
+    from outdoor_nav.core.guidance import distance
+    source = File(__file__).parents[1]/'outdoor_nav/executor.py'
+    cls = next(n for n in ast.parse(source.read_text()).body if isinstance(n, ast.ClassDef) and n.name=='Executor')
+    methods = [n for n in cls.body if isinstance(n, ast.AsyncFunctionDef) and n.name in ('guided_path','plan_guided_window')]
+    def pose(x=0., y=0.): return S(pose=S(position=S(x=x,y=y), orientation=S(z=0.,w=1.)))
+    def goal(): return S(goal=pose(), start=pose())
+    scope = dict(Path=lambda: S(header=S(), poses=[]), validate_point=validate_point, distance=distance,
+                 free_via_point=free_via_point, observed_obstacle=observed_obstacle,
+                 ComputePathToPose=S(Goal=goal), GoalStatus=S(STATUS_SUCCEEDED=4),
+                 healthy_scan=healthy_scan, math=math)
+    exec(compile(ast.Module(body=methods, type_ignores=[]), '<production>', 'exec'), scope)
+    start, end = {'x':0.,'y':0.}, {'x':20.,'y':0.}
+    guidance = RouteGuidance([], start, end)
+    def run(group):
+        goals=[]
+        def send(req):
+            p=req.goal.pose.position; goals.append(p.x)
+            return S(accepted=True, get_result_async=lambda: S(
+                status=4, result=S(path=S(poses=[req.start, pose(p.x,p.y)]))))
+        async def result(value, task): return value
+        node=S(hardware=False, global_map=None, scan=None, result=result, config=dict(
+            group_straight_legs=group, straight_leg_span_m=8., controller_goal_tolerance_m=.5,
+            planner_tolerance_m=.2), path_client=S(send_goal_async=send),
+            get_clock=lambda: S(now=lambda: S(to_msg=lambda: None, nanoseconds=0)))
+        node.plan_guided_window = lambda g,w,p,t,group=None: scope['plan_guided_window'](node,g,w,p,t,group)
+        asyncio.run(scope['guided_path'](node, guidance, guidance.window(start), start, 'task'))
+        return goals
+    grouped = run(True)
+    # Window starts 1 m ahead; one query reaches the configured span (plus a sample).
+    assert len(grouped)==1 and 8. <= grouped[0] <= 9.
+    station = run(False)
+    assert len(station)>5 and station[0]==pytest.approx(1.)
