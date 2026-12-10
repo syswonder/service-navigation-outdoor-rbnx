@@ -1,0 +1,48 @@
+# Robonix 室外导航服务
+
+[English](README.md) | **简体中文**
+
+本服务接收 Scene 或其他客户端提供的有序室外参考路线，使用 Nav2 和实时传感器数据做局部规划与避障，再向外部底盘发送经过守卫检查的速度指令。Mapping 提供参考路线，Localization 提供位姿和就绪状态，Scene 绑定已加载的地图并显示任务进度。
+
+## 构建与部署
+
+使用 Ubuntu 22.04、ROS 2 Humble，以及中央目录包含室外导航契约的 Robonix。安装 Nav2 规划器、控制器、Regulated Pure Pursuit 控制器、速度平滑器和生命周期管理器，以及用于雷达投影的 `pointcloud_to_laserscan`。在兼容 ROS 的 Python 环境中安装 Robonix API、NumPy、PyYAML、Pillow 和本包的 `robonix` 可选依赖。
+
+~~~bash
+source /opt/ros/humble/setup.bash
+bash scripts/build.sh
+~~~
+
+构建生成 gRPC/MCP bindings。可用 `OUTDOOR_SERVICE_PYTHON` 指定兼容 ROS 的 Python。将[部署示例](config/deployment.example.yaml)合入整机清单，再将 [Nav2 参数示例](config/nav2_params.example.yml)复制到部署目录。`params_file` 相对整机清单解析。在整机目录先运行 `rbnx build -f robonix_manifest.yaml`，再运行 `rbnx boot -f robonix_manifest.yaml`。启动入口先运行 bridge，由 Driver INIT 解析依赖并启动导航链。
+
+| 配置 | 核对内容 |
+| --- | --- |
+| `provider_ids.cloud` | 实际雷达 provider、消息坐标系及传感器到车体的 TF。 |
+| `provider_ids.localization` | ROS 里程计和定位就绪状态的 provider。可通过 `topic_remap` 显式绑定单个话题。 |
+| TF 和里程计 | 新鲜的 `map → odom → base_link` 变换和速度反馈。每条动态 TF 只配置一个发布者。 |
+| `velocity_output_topic`、`policy.motion_enabled` | 默认输出到非运动话题 `/robonix/nomotion/outdoor_cmd_vel`，并禁用运动。实车执行时绑定底盘实际输入，并核对配置与反馈。 |
+
+## 路线执行
+
+- 平地示例使用 NavFn 局部规划、DWB 计算速度。示例的 10 Hz 是控制循环频率。跟踪过程中执行器可每秒重新规划，无有效路径或引导点变化时可以提前规划。新旧路径基本一致时可继续使用控制器当前路径。
+- 新鲜代价图和雷达共同确认中间途经点被占用时，找到后续可行路径后可绕过该点。任务仍需到达最终目标。
+- 任务携带地图 ID、版本和原点时，路线与这组地图身份绑定。Scene 下发前会向 Mapping 核对地图身份。`base_link` 路线支持经标定的天线偏移，历史天线路线沿用零偏移兼容检查。
+- 可选的足式步态切换要求显式路线区段、底盘步态指令接口和实测步态确认。楼梯模式在楼梯区段及缓冲范围暂停局部避障，沿参考线跟踪。速度守卫继续检查真实扫描和定位时效。该模式需按实际底盘单独验收。
+- 定位短时转入惯性估计且仍就绪时，可继续已有任务。新任务等待 RTK。惯导到点需等待 RTK 确认，恢复校正也可能触发旧控制目标释放和重规划。
+
+## 接口
+
+中央 `robonix/service/navigation_outdoor` 契约通过 gRPC/MCP 提供 `follow_reference`、`status`、`cancel`、`stop`。Executor 通过强类型的 `follow_reference/status` 和 `follow_reference/cancel` 跟踪或取消执行。`costmap` 发布 ROS 2 占用网格。详见[请求与生命周期说明](CAPABILITY.md)。
+
+直接下发时使用 `frame_id: map`、最多 4096 个有限坐标的参考折线点、与末点完全相同的目标，以及 32 位小写十六进制 `request_id`。相同请求重试时复用 ID。新任务须等上一个任务释放运动控制。取消受理后仍需确认停车，以执行状态 `succeeded` 为到达依据。
+
+语义目的地任务先由 Pilot 调用 Scene 的 `list_outdoor_targets` 和 `resolve_outdoor_target`，再将返回的 `execution_json` 传作 `follow_reference.request_json`。Executor 跟踪该次执行。Pilot 到实车的完整链路仍待现场验证。
+
+## 测试与诊断
+
+~~~bash
+source /opt/ros/humble/setup.bash
+PYTHONPATH=. python3 -m pytest -q
+~~~
+
+隔离测试范围见[验证记录](docs/VALIDATION.md)，网页对接见 [Scene 集成说明](docs/WEB_TESTING.md)，执行数据的采集和取回见[记录说明](docs/RECORDING.md)。
