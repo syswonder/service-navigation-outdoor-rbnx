@@ -281,24 +281,25 @@ class SceneNavigation:
             run_id = self.execution.follow_reference(request)
             return {"accepted":True,"run_id":run_id,**request}
 
+    def reference_request(self, route, request_id):
+        status = self.status()
+        if not status["ready"]:
+            raise ApiError(503, "Navigation is not ready: " + str(status.get("not_ready_reasons", [])))
+        if (route.get("frame_id") != "map"
+                or route.get("origin_wgs84") != (self.current_map or {}).get("origin_wgs84")
+                or (self.current_map and any(route.get(k) != self.current_map[k] for k in ("map_id", "version")))):
+            raise ApiError(409, "Route differs from the loaded map and localization reference")
+        grade = status.get("localization_grade")
+        if grade not in ("fixed", "float"):
+            raise ApiError(503, "No accepted localization grade")
+        return {"frame_id": "map", "reference_path": route["reference_path"], "goal": route["goal"],
+                "request_id": request_id, "localization_grade": grade,
+                "arrival_tolerance_m": self.policy[grade + "_arrival_m"],
+                "map_id": route["map_id"], "version": route["version"],
+                "origin_wgs84": route["origin_wgs84"], "intervals": route.get("intervals", [])}
+
     def submit_reference(self, route, request_id, source):
-        def build():
-            status = self.status()
-            if not status["ready"]:
-                raise ApiError(503, "Navigation is not ready: " + str(status.get("not_ready_reasons", [])))
-            if (route.get("frame_id") != "map"
-                    or route.get("origin_wgs84") != (self.current_map or {}).get("origin_wgs84")
-                    or (self.current_map and any(route.get(k) != self.current_map[k] for k in ('map_id','version')))):
-                raise ApiError(409, "Route differs from the loaded map and localization reference")
-            grade = status.get("localization_grade")
-            if grade not in ("fixed","float"):
-                raise ApiError(503, "No accepted localization grade")
-            return {"frame_id":"map","reference_path":route["reference_path"],"goal":route["goal"],
-                    "request_id":request_id,"localization_grade":grade,
-                    "arrival_tolerance_m":self.policy[grade+"_arrival_m"],
-                    "map_id":route["map_id"],"version":route["version"],
-                    "origin_wgs84":route["origin_wgs84"],"intervals":route.get("intervals",[])}
-        return self._follow_recorded(request_id,source,build)
+        return self._follow_recorded(request_id, source, lambda: self.reference_request(route, request_id))
 
     def cancel(self, run_id):
         if not isinstance(run_id, str) or not re.fullmatch("[a-f0-9]{32}", run_id):

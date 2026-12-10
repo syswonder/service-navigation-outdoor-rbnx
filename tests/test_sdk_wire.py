@@ -32,6 +32,7 @@ class Worker:
         self.active_value = False
         self.started = False
         self.current = None
+        self.status_unavailable = False
 
     def start(self, config):
         self.started = True
@@ -52,6 +53,8 @@ class Worker:
         if path.endswith("/cancel"):
             self.current["state"] = "canceled"
             return self.current
+        if self.status_unavailable:
+            raise OSError("Temporary status failure")
         return self.current
 
 
@@ -111,14 +114,29 @@ def test_real_sdk_driver_and_rpc_mcp_wire(monkeypatch):
             pb.Status_Request(run_id="a" * 32), timeout=5
         )
         assert status.known and status.state == "accepted"
+        follow_status = rpc.RobonixServiceNavigationOutdoorFollowReferenceStatusStub(channel)
+        run_status = follow_status.FollowReferenceStatus(
+            pb.FollowReferenceStatus_Request(run_id=accepted.run_id), timeout=5
+        )
+        assert run_status.known and run_status.state == "running"
+        assert json.loads(run_status.status_json)["state"] == "accepted"
         response = asyncio.run(
             bridge.service._mcp_app.call_tool("status", {"run_id": "a" * 32})
         )
         assert "accepted" in str(response)
-        cancel = rpc.RobonixServiceNavigationOutdoorCancelStub(channel).Cancel(
+        worker.status_unavailable = True
+        unavailable = follow_status.FollowReferenceStatus(
+            pb.FollowReferenceStatus_Request(run_id=accepted.run_id), timeout=5
+        )
+        assert not unavailable.known and unavailable.state == "running"
+        worker.status_unavailable = False
+        cancel = rpc.RobonixServiceNavigationOutdoorFollowReferenceCancelStub(channel).Cancel(
             pb.Cancel_Request(run_id="a" * 32), timeout=5
         )
         assert cancel.accepted and worker.current["state"] == "canceled"
+        assert follow_status.FollowReferenceStatus(
+            pb.FollowReferenceStatus_Request(run_id=accepted.run_id), timeout=5
+        ).state == "canceled"
         # Invalid config fails before changing worker state.
         bad = driver.Driver(
             lifecycle_pb2.Driver_Request(

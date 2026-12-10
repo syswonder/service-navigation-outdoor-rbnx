@@ -5,6 +5,8 @@ description: Follow an external map-frame reference route with live obstacle avo
 
 Provides `robonix/service/navigation_outdoor/{follow_reference,status,cancel,stop}` over gRPC/MCP and `costmap` over ROS2. The provider uses the shared `robonix/lifecycle/driver`.
 
+For natural-language outdoor destinations, read Scene's `list_outdoor_targets` and call `resolve_outdoor_target` for the selected target. Pass its `execution_json` unchanged as `follow_reference.request_json`. Executor tracks the accepted run with `follow_reference/status` and stops it with `follow_reference/cancel` when the user cancels the plan. Report arrival after the navigation run succeeds.
+
 `follow_reference(request_json)` accepts a JSON object with `frame_id: map`, finite `reference_path` points, `goal`, and a 32-character lowercase hex `request_id`. Optional `arrival_tolerance_m` and `localization_grade` override task policy. The final reference point must equal the exact goal; yaw is optional. Reuse request_id only for an identical execution. A new execution cancels its predecessor and waits for its measured stop before owning motion.
 
 Poll `status(run_id)` after acceptance. `succeeded` means final goal and measured standstill passed; intermediate reference points are not stopping goals. `cancel` acceptance is not stop confirmation. `stop` deactivates and waits for fresh measured standstill; Driver activation is required to resume.

@@ -7,6 +7,7 @@ from robonix_api import ATLAS, Service, Ok, Err, Deferred
 from outdoor_execution_mcp import (
     FollowReference_Request,
     FollowReference_Response,
+    FollowReferenceStatus_Response,
     Status_Request,
     Status_Response,
     Cancel_Request,
@@ -181,6 +182,33 @@ def cancel(req: Cancel_Request) -> Cancel_Response:
         return Cancel_Response(accepted=False, detail=str(e))
 
 
+def execution_status(req: Status_Request) -> FollowReferenceStatus_Response:
+    """Poll an outdoor route run. A missing reply never confirms arrival or stop."""
+    result = status(req)
+    payload = json.loads(result.status_json)
+    state = result.state
+    if req.run_id:
+        if not re.fullmatch("[a-f0-9]{32}", req.run_id):
+            state = "failed"
+        elif state not in ("succeeded", "failed", "canceled"):
+            state = "running"
+    return FollowReferenceStatus_Response(
+        known=result.known, state=state,
+        detail=payload.get("reason") or payload.get("error") or result.state,
+        status_json=result.status_json,
+    )
+
+
+def companion_status(req: Status_Request) -> FollowReferenceStatus_Response:
+    """Read the state of the accepted reference-route run."""
+    return execution_status(req)
+
+
+def companion_cancel(req: Cancel_Request) -> Cancel_Response:
+    """Request cancellation of the accepted reference-route run."""
+    return cancel(req)
+
+
 def stop(req: Stop_Request) -> Stop_Response:
     """Deactivate motion and wait for a fresh measured standstill. Explicit Driver activation is required before new movement."""
     try:
@@ -194,6 +222,7 @@ def stop(req: Stop_Request) -> Stop_Response:
 
 from outdoor_execution_pb2 import (
     FollowReference_Response as FollowPB,
+    FollowReferenceStatus_Response as FollowStatusPB,
     Status_Response as StatusPB,
     Cancel_Response as CancelPB,
     Stop_Response as StopPB,
@@ -214,8 +243,13 @@ for name, handler, response in (
     ("stop", stop, StopPB),
 ):
     contract = "robonix/service/navigation_outdoor/" + name
-    service.mcp(contract)(handler)
+    # Both aliases use the same MCP tool. The detailed Nav2 state is retained in status_json.
+    aliases = ("robonix/service/navigation_outdoor/follow_reference/" + name,) if name in ("status", "cancel") else ()
+    service.mcp(contract, aliases=aliases)(execution_status if name == "status" else handler)
     service.grpc(contract)(grpc_handler(handler, response))
+
+service.grpc("robonix/service/navigation_outdoor/follow_reference/status")(grpc_handler(companion_status, FollowStatusPB))
+service.grpc("robonix/service/navigation_outdoor/follow_reference/cancel")(grpc_handler(companion_cancel, CancelPB))
 
 if __name__ == "__main__":
     service.run()

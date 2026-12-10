@@ -11,6 +11,10 @@ stop: bash scripts/stop.sh
 capabilities:
   - name: robonix/service/navigation_outdoor/follow_reference
     transport: [grpc, mcp]
+  - name: robonix/service/navigation_outdoor/follow_reference/status
+    transport: [grpc, mcp]
+  - name: robonix/service/navigation_outdoor/follow_reference/cancel
+    transport: [grpc, mcp]
   - name: robonix/service/navigation_outdoor/status
     transport: [grpc, mcp]
   - name: robonix/service/navigation_outdoor/cancel

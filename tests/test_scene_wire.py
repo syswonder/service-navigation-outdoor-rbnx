@@ -45,7 +45,7 @@ def test_generated_provider_handoff_and_cancel(nav, monkeypatch):
         cls, method, add, _ = resolve_servicer(contract, contracts)
         add(bind_user_handler(cls, method, handler)(), server)
         bound += 1
-    assert bound == 4
+    assert bound == 6
     port = server.add_insecure_port("127.0.0.1:0")
     server.start()
 
