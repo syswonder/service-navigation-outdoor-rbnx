@@ -110,88 +110,17 @@ def planner_harness():
     methods = [n for n in cls.body if isinstance(n, ast.AsyncFunctionDef)
                and n.name in ('guided_path', 'plan_guided_window')]
     def pose(x=0., y=0.):
-        return S(pose=S(position=S(x=x, y=y), orientation=S(z=0., w=1.)))
+        return S(header=S(), pose=S(position=S(x=x, y=y), orientation=S(z=0., w=1.)))
     def goal():
         return S(goal=pose(), start=pose())
-    scope = dict(Path=lambda:S(header=S(), poses=[]), validate_point=validate_point,
+    from bisect import bisect_left
+    from outdoor_nav.core.rolling_goal import candidates, stops_before_guide
+    scope = dict(bisect_left=bisect_left, rolling_candidates=candidates, stops_before_guide=stops_before_guide, Path=lambda:S(header=S(), poses=[]), validate_point=validate_point,
                  free_via_point=free_via_point, observed_obstacle=observed_obstacle,
                  ComputePathToPose=S(Goal=goal), GoalStatus=S(STATUS_SUCCEEDED=4),
                  healthy_scan=healthy_scan, math=math)
     exec(compile(ast.Module(body=methods, type_ignores=[]), '<production>', 'exec'), scope)
     return scope, pose
-
-
-def test_failed_occupied_bend_skips_only_after_next_path_succeeds():
-    import asyncio
-    from functools import partial
-
-    scope, pose = planner_harness()
-    a, b, c = {'x':0., 'y':0.}, {'x':2., 'y':0.}, {'x':2., 'y':2.}
-    def run(final=False, blocked_next=False, stale=False, no_hit=False):
-        g = RouteGuidance([a,b] if final else [a,b,c], a, b if final else c)
-        grid = S(header=S(frame_id='map', stamp=S(sec=1 if stale else 10, nanosec=0)),
-                 info=S(width=10, height=10, resolution=1.,
-                        origin=S(position=S(x=0.,y=0.), orientation=S(x=0.,y=0.,z=0.,w=1.))),
-                 data=[100]*100)  # No nearby free cell: shifted target also fails.
-        called=[]
-        def send(req):
-            p=req.goal.pose.position;called.append((p.x,p.y))
-            failed = len(called)==1 or blocked_next
-            result=S(status=6 if failed else 4,
-                     result=S(path=S(poses=[] if failed else [pose(0,0),pose(p.x,p.y)])))
-            return S(accepted=True,get_result_async=lambda:result,cancel_goal_async=lambda:None)
-        async def result(value, task):return value
-        n=S(hardware=True,global_map=grid,scan=S(header=S(frame_id='base_link',stamp=S(sec=10,nanosec=0)),
-            ranges=[math.inf if no_hit else 2.],range_min=.1,range_max=8.,angle_min=0.,angle_increment=.1),
-            config={'sensor_timeout_s':1.}, path_client=S(send_goal_async=send),result=result,
-            get_clock=lambda:S(now=lambda:S(nanoseconds=10_100_000_000,to_msg=lambda:None)))
-        n.plan_guided_window = partial(scope['plan_guided_window'], n)
-        bend_index=g.points.indices[1]
-        path=asyncio.run(scope['guided_path'](n,g,(bend_index,),{**a,'yaw':0.},'task'))
-        return path,g,called
-    path,g,called=run()
-    assert path is not None and called==[(2.,0.),(2.,.5)] and g.skipped=={4}
-    for kwargs in ({'final':True},{'blocked_next':True},{'stale':True},{'no_hit':True}):
-        path,g,called=run(**kwargs)
-        assert path is None and not g.skipped
-
-
-def test_guided_path_plans_through_each_half_metre_station():
-    import asyncio
-    from functools import partial
-
-    scope, pose = planner_harness()
-    start, end = {'x': 0., 'y': 0.}, {'x': 6., 'y': 0.}
-    guidance = RouteGuidance([], start, end)
-    calls = []
-
-    def run(failed_calls):
-        calls.clear()
-
-        def send(request):
-            point = request.goal.pose.position
-            calls.append(point.x)
-            success = len(calls) not in failed_calls
-            result = S(status=4 if success else 6, result=S(path=S(
-                poses=[request.start, pose(point.x, point.y)] if success else []
-            )))
-            return S(accepted=True, get_result_async=lambda: result)
-
-        async def result(value, task):
-            return value
-
-        node = S(
-            hardware=False, global_map=None, scan=None, result=result, config={},
-            path_client=S(send_goal_async=send),
-            get_clock=lambda: S(now=lambda: S(to_msg=lambda: None, nanoseconds=0)),
-        )
-        node.plan_guided_window = partial(scope['plan_guided_window'], node)
-        return asyncio.run(scope['guided_path'](node, guidance, (1, 2, 3), start, 'task'))
-
-    assert run(set()).poses[-1].pose.position.x == 1.5
-    assert calls == [.5, 1., 1.5]
-    assert guidance.points[-1] == end
-    assert not guidance.skipped
 
 
 def test_progress_advances_at_the_adjusted_station():

@@ -250,13 +250,7 @@ class SampledPolyline(Sequence):
 
 
 class RouteGuidance:
-    """Ordered, short planning legs; road geometry is guidance, never map data.
-
-    Simplify survey noise before subdividing long edges. Progress only visits the
-    next leg, never the globally nearest road (which can be a later parallel arm
-    of a U). A rolling window has several legs, so RPP drives through the via
-    points rather than treating every road vertex as a stopping goal.
-    """
+    """Ordered shape guides with dense stations retained for stair tracking."""
 
     def __init__(self, reference, start, goal, checkpoints=(), checkpoint_tolerance=.25,
                  turn_degrees=None, turn_support_m=.8):
@@ -392,14 +386,19 @@ class RouteGuidance:
     def target(self, index):
         return self.adjusted.get(index, self.points[index])
 
-    def window(self, position):
-        """Return an ordered ~6 m horizon and its identity for preemption.
+    def window(self, position, sparse=False):
+        """Advance in route order; return one shape guide or a dense stair window.
 
-        Advance before the controller approaches its temporary endpoint. Crossing
-        a station's end-plane also permits an obstacle detour up to 1.5 m away.
-        Neither test can skip ahead to a spatially adjacent, later road segment.
+        Crossing a station's end-plane permits a detour up to 1.5 m away.
+        Neither mode searches a spatially adjacent, later road segment.
         """
+        if sparse:
+            self.index = self.points.indices[bisect_left(self.points.indices, self.index)]
         while not self.final_leg:
+            if sparse:
+                self.index = self.points.indices[bisect_left(self.points.indices, self.index)]
+                if self.final_leg:
+                    break
             if self.index in self.turns and self.index not in self.completed_turns:
                 break
             if self.index in self.skipped:
@@ -429,6 +428,8 @@ class RouteGuidance:
             if distance(position, b) > 0.6 and not (crossed and lateral <= 1.5) and not turned:
                 break
             self.index += 1
+        if sparse:
+            return (self.index,)
         end, ahead = self.index, distance(position, self.target(self.index))
         # Bound per-replan action calls even for extremely tightly spaced bends.
         while end not in self.checkpoints and end + 1 < len(self.points) and end - self.index < 11:

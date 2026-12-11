@@ -10,6 +10,8 @@ import signal
 import threading
 import time
 
+import yaml
+
 import rclpy
 from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Odometry, OccupancyGrid, Path as NavPath
@@ -53,6 +55,8 @@ class OutdoorExecutor(Executor):
         Node.__init__(self, "outdoor_execution")
         self.runtime = load_runtime(runtime_file)
         self.config = self.runtime["policy"]
+        params = yaml.safe_load(Path(self.runtime['params_file']).read_text())
+        self.planner_allow_unknown = params['planner_server']['ros__parameters']['GridBased'].get('allow_unknown', True)
         self.hardware = True
         self.base_frame = "base_link"
         self.arrival_tolerance = 0.5

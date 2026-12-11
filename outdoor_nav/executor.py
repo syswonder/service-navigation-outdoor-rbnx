@@ -1,6 +1,7 @@
 """Reference-route execution, extracted from outdoorNav without road planning."""
 
 import math
+from bisect import bisect_left
 import os
 import threading
 import time
@@ -27,10 +28,9 @@ from tf2_ros import Buffer, TransformListener
 from unique_identifier_msgs.msg import UUID
 
 from .http import ApiError, serve
-from .core.guidance import (RouteGuidance, validate_point, free_via_point, observed_obstacle,
-                            arrived_at_checkpoint, leg_goal_tolerance)
+from .core.guidance import RouteGuidance, arrived_at_checkpoint, leg_goal_tolerance
+from .core.rolling_goal import candidates as rolling_candidates, stops_before_guide
 from .core.tasks import TaskStore, TERMINAL, ProgressBudget
-from .core.scan_health import healthy_scan
 from rclpy.parameter import Parameter
 from rcl_interfaces.srv import SetParametersAtomically
 from rclpy.qos import (
@@ -623,45 +623,38 @@ class Executor(Node):
         self.leg_goal_tolerance_used = tolerance
 
     async def guided_path(self, guidance, window, position, task_id):
-        # Keep every station in the ordered window. Occupied stations are
-        # handled explicitly by the collision-aware planner below.
         return await self.plan_guided_window(guidance, window, position, task_id)
 
     async def plan_guided_window(self, guidance, window, position, task_id):
-        """Join sensor-costmap NavFn legs into one continuous controller path.
-
-        Explicit starts prevent every leg from being planned from the robot.
-        Preserve the planner's obstacle detours; do not substitute road lines or
-        write the reference geometry into either costmap.
-        """
-        path = Path()
-        path.header.frame_id = "map"
-        path.header.stamp = self.get_clock().now().to_msg()
-        start = validate_point(position)
-        window = list(window)
-        skipped = set()
-        confirmed_skips = set()
-        for offset, index in enumerate(window):
-            reference = guidance.points[index]
-            point = reference
-            if index != len(guidance.points) - 1 and index not in guidance.checkpoints:
-                point = free_via_point(point, self.global_map)
+        """Plan to one ordered shape guide, or a reachable rolling-map proxy."""
+        if not window:
+            return None
+        index = window[0]
+        reference = guidance.points[index]
+        corner = bisect_left(guidance.points.indices, index)
+        previous = guidance.points.corners[max(0, corner-1)]
+        required = index in guidance.checkpoints or index == len(guidance.points)-1
+        now_s = self.get_clock().now().nanoseconds / 1e9
+        grid = self.global_map
+        choices = rolling_candidates(grid, position, reference, previous,
+            self.config.get('footprint_radius_m', .6), now_s,
+            allow_unknown=getattr(self, 'planner_allow_unknown', True), required=required)
+        self.planner_failure = f"No reachable goal inside the costmap for guide {index}"
+        for point, temporary in choices:
             request = ComputePathToPose.Goal()
-            request.goal.header = path.header
-            request.goal.pose.position.x = point["x"]
-            request.goal.pose.position.y = point["y"]
-            previous = guidance.points[max(0, index - 1)]
-            heading = math.atan2(point["y"] - previous["y"], point["x"] - previous["x"])
-            request.goal.pose.orientation.z = math.sin(heading / 2)
-            request.goal.pose.orientation.w = math.cos(heading / 2)
+            request.goal.header.frame_id = 'map'
+            request.goal.header.stamp = self.get_clock().now().to_msg()
+            request.goal.pose.position.x = point['x']
+            request.goal.pose.position.y = point['y']
+            heading = math.atan2(reference['y']-previous['y'], reference['x']-previous['x'])
+            request.goal.pose.orientation.z = math.sin(heading/2)
+            request.goal.pose.orientation.w = math.cos(heading/2)
             request.use_start = True
-            request.start.header = path.header
-            request.start.pose.position.x = start["x"]
-            request.start.pose.position.y = start["y"]
-            request.start.pose.orientation.w = 1.0
-            planner = await self.result(
-                self.path_client.send_goal_async(request), task_id
-            )
+            request.start.header = request.goal.header
+            request.start.pose.position.x = position['x']
+            request.start.pose.position.y = position['y']
+            request.start.pose.orientation.w = 1.
+            planner = await self.result(self.path_client.send_goal_async(request), task_id)
             if not planner.accepted:
                 raise RuntimeError("Planner rejected the goal")
             try:
@@ -669,107 +662,53 @@ class Executor(Node):
             except Exception:
                 planner.cancel_goal_async()
                 raise
-            leg = result.result.path.poses
-            if self.hardware and guidance.final_leg and len(leg) == 1:
-                # A coincident destination still needs a path for final heading alignment.
+            path = result.result.path
+            leg = path.poses
+            if self.hardware and guidance.final_leg and not temporary and len(leg) == 1:
                 leg = [request.start, *leg]
-            usable = result.status == GoalStatus.STATUS_SUCCEEDED and len(leg) >= 2
-            if usable and index < len(guidance.points) - 1:
+            usable = (result.status == GoalStatus.STATUS_SUCCEEDED and len(leg) >= 2
+                      and path.header.frame_id == 'map')
+            allowance = self.config.get('planner_tolerance_m', .2)+.05
+            if index in guidance.checkpoints:
+                allowance = max(allowance, guidance.checkpoint_tolerance/2)
+            if usable:
                 end = leg[-1].pose.position
-                leg_tolerance = self.config.get("controller_goal_tolerance_m", .5)
-                # Dense stations can be closer than the controller's goal
-                # tolerance; reaching one still constitutes forward progress.
-                inside_tolerance = min(leg_tolerance, math.hypot(
-                    reference['x']-position['x'], reference['y']-position['y']) / 2)
-                if index in guidance.checkpoints:
-                    # Accept the planner's own goal tolerance: demanding half the
-                    # boundary tolerance rejected normal NavFn shortcuts and
-                    # stopped the robot right in front of the stairs.
-                    allowance = max(guidance.checkpoint_tolerance / 2,
-                                    self.config.get("planner_tolerance_m", .2) + .05)
-                    leg_tolerance = min(leg_tolerance, allowance)
-                    # Only a path that barely leaves the robot is "no path";
-                    # the leg legitimately starts close to the boundary.
-                    inside_tolerance = .05
-                    usable = math.hypot(end.x-reference["x"], end.y-reference["y"]) <= allowance
-                inside_goal = math.hypot(end.x-position["x"], end.y-position["y"]) <= inside_tolerance
-                forward = ((end.x-start["x"])*(reference["x"]-previous["x"])
-                           + (end.y-start["y"])*(reference["y"]-previous["y"]))
-                usable = usable and not inside_goal and (index in guidance.bends or forward > 0)
-            if not usable and index in guidance.checkpoints:
-                self.planner_failure = f"Required gait boundary {index} has no path; refusing to skip it"
-                return None
-            if not usable:
-                now_s = self.get_clock().now().nanoseconds / 1e9
-                if (index < len(guidance.points)-1
-                        and self.scan is not None
-                        and healthy_scan(self.scan, now_s, self.config['sensor_timeout_s'])
-                        and observed_obstacle(guidance.points[index], self.global_map,
-                                              position, now_s, scan=self.scan)):
-                    next_index = index+1
-                    next_point = guidance.points[next_index]
-                    if (len(window) < 12
-                            and math.hypot(next_point['x']-position['x'],
-                                           next_point['y']-position['y']) <= 6.0):
-                        if offset + 1 == len(window) or next_index < window[offset + 1]:
-                            window.insert(offset + 1, next_index)
-                        skipped.add(index)
-                        continue
-                # A sampled station may itself be occupied. Try the next station
-                # on the SAME straight edge, allowing NavFn to go around it.
-                # Never skip a bend or the window/final goal to obtain a shortcut.
-                if index not in guidance.bends and offset + 1 < len(window):
-                    next_point = guidance.points[window[offset + 1]]
-                    if (
-                        math.hypot(
-                            next_point["x"] - start["x"], next_point["y"] - start["y"]
-                        )
-                        <= 4.1
-                    ):
-                        continue
-                # An unreachable later station does not invalidate the part
-                # already planned. Follow it and retry from a closer position.
-                self.planner_failure = (
-                    f"No advancing path at via {index} ({point['x']:.2f}, {point['y']:.2f}); "
-                    f"planner status {result.status}, {len(leg)} poses"
-                )
-                if not path.poses:
+                usable = (math.hypot(end.x-point['x'], end.y-point['y']) <= allowance
+                    and stops_before_guide(leg, previous, reference,
+                        guidance.checkpoint_tolerance if index in guidance.checkpoints else .6))
+                if not guidance.final_leg or temporary:
+                    minimum = .05 if index in guidance.checkpoints else min(
+                        self.config.get('controller_goal_tolerance_m', .5),
+                        math.hypot(point['x']-position['x'], point['y']-position['y'])/2)
+                    usable = usable and math.hypot(end.x-position['x'], end.y-position['y']) > minimum
+            # A rolling origin may move while the action runs; never ship a path
+            # planned against a stale snapshot or an endpoint now outside it.
+            live = self.global_map
+            if usable:
+                stamp = live.header.stamp
+                age = self.get_clock().now().nanoseconds/1e9-(stamp.sec+stamp.nanosec/1e9)
+                before, after = grid.info, live.info
+                same_window = (before.width == after.width and before.height == after.height
+                    and before.resolution == after.resolution and before.origin == after.origin)
+                snapshot_stamp = grid.header.stamp
+                snapshot_age = self.get_clock().now().nanoseconds/1e9-(snapshot_stamp.sec+snapshot_stamp.nanosec/1e9)
+                if not (-.1 <= age < 3. and -.1 <= snapshot_age < 3. and same_window):
+                    self.planner_failure = "Costmap window changed while planning"
                     return None
-                break
-            # NavFn tolerance can end a leg near (not exactly on) a via point.
-            # Start the next leg at its ACTUAL end to avoid a disconnected join.
-            if path.poses:
-                path.poses.extend(leg[1:])
-            else:
-                path.poses.extend(leg)
-            end = path.poses[-1].pose.position
-            start = {"x": end.x, "y": end.y}
-            if point != reference:
-                guidance.adjusted[index] = start
-            else:
-                guidance.adjusted.pop(index, None)
-            confirmed_skips.update(skipped)
-            skipped.clear()
-        # Intermediate leg-end orientations must not make the controller stop.
-        # Commit skipped stations only after a complete obstacle-aware path
-        # to a later station succeeds; a failed detour must not advance progress.
-        new_skips = confirmed_skips - set(guidance.skipped)
-        guidance.skipped.update(confirmed_skips)
-        record = getattr(self, "record_event", None)
-        if record is not None:
-            for index in sorted(new_skips):
-                point = guidance.points[index]
-                record("skip", index=index, x=point["x"], y=point["y"])
-        for a, b in zip(path.poses, path.poses[1:]):
-            heading = math.atan2(
-                b.pose.position.y - a.pose.position.y,
-                b.pose.position.x - a.pose.position.x,
-            )
-            a.pose.orientation.z, a.pose.orientation.w = (
-                math.sin(heading / 2),
-                math.cos(heading / 2),
-            )
-        return path
+            if not usable:
+                self.planner_failure = f"No advancing path to guide {index}; planner status {result.status}"
+                continue
+            path.poses = leg
+            path.header = request.goal.header
+            if not temporary and index not in guidance.checkpoints and not guidance.final_leg:
+                guidance.adjusted[index] = {'x':end.x, 'y':end.y}
+            for a, b in zip(leg, leg[1:]):
+                heading = math.atan2(b.pose.position.y-a.pose.position.y,
+                                     b.pose.position.x-a.pose.position.x)
+                a.pose.orientation.z, a.pose.orientation.w = math.sin(heading/2), math.cos(heading/2)
+            self.planner_failure = None
+            return path
+        return None
 
     async def execute(self, handle):
         task_id = bytes(handle.goal_id.uuid).hex()
@@ -843,7 +782,7 @@ class Executor(Node):
                 schedule = getattr(self, 'gait_schedule', None)
                 if schedule is not None:
                     guidance.sync_route(schedule.route)
-                guidance.window(position)
+                guidance.window(position, sparse=self.controller_id() != 'StairsFollowPath')
                 turn = guidance.pending_turn()
                 if (turn is not None and guidance.index == turn
                         and (math.dist((position['x'],position['y']),
@@ -878,7 +817,7 @@ class Executor(Node):
                 controller_used = controller_id
                 now = self.get_clock().now().nanoseconds / 1e9
                 budget.moved(position["x"], position["y"], now)
-                window = guidance.window(position)
+                window = guidance.window(position, sparse=self.controller_id() != 'StairsFollowPath')
                 leg_tolerance = leg_goal_tolerance(
                     bool(window) and window[-1] in guidance.checkpoints,
                     getattr(self, "effective_goal_tolerance", self.config["controller_goal_tolerance_m"]),
