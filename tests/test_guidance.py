@@ -104,7 +104,7 @@ def planner_harness():
     # Execute the production async methods without importing ROS on this host.
     import ast
     from pathlib import Path
-    from outdoor_nav.core.guidance import validate_point, free_via_point, observed_obstacle, distance
+    from outdoor_nav.core.guidance import validate_point, free_via_point, observed_obstacle
     tree = ast.parse((Path(__file__).parents[1]/'outdoor_nav/executor.py').read_text())
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Executor')
     methods = [n for n in cls.body if isinstance(n, ast.AsyncFunctionDef)
@@ -114,7 +114,7 @@ def planner_harness():
     def goal():
         return S(goal=pose(), start=pose())
     scope = dict(Path=lambda:S(header=S(), poses=[]), validate_point=validate_point,
-                 free_via_point=free_via_point, observed_obstacle=observed_obstacle, distance=distance,
+                 free_via_point=free_via_point, observed_obstacle=observed_obstacle,
                  ComputePathToPose=S(Goal=goal), GoalStatus=S(STATUS_SUCCEEDED=4),
                  healthy_scan=healthy_scan, math=math)
     exec(compile(ast.Module(body=methods, type_ignores=[]), '<production>', 'exec'), scope)
@@ -143,7 +143,7 @@ def test_failed_occupied_bend_skips_only_after_next_path_succeeds():
         async def result(value, task):return value
         n=S(hardware=True,global_map=grid,scan=S(header=S(frame_id='base_link',stamp=S(sec=10,nanosec=0)),
             ranges=[math.inf if no_hit else 2.],range_min=.1,range_max=8.,angle_min=0.,angle_increment=.1),
-            config={'sensor_timeout_s':1.,'group_straight_legs':False}, path_client=S(send_goal_async=send),result=result,
+            config={'sensor_timeout_s':1.}, path_client=S(send_goal_async=send),result=result,
             get_clock=lambda:S(now=lambda:S(nanoseconds=10_100_000_000,to_msg=lambda:None)))
         n.plan_guided_window = partial(scope['plan_guided_window'], n)
         bend_index=g.points.indices[1]
@@ -181,7 +181,7 @@ def test_guided_path_plans_through_each_half_metre_station():
             return value
 
         node = S(
-            hardware=False, global_map=None, scan=None, result=result, config={'group_straight_legs':False},
+            hardware=False, global_map=None, scan=None, result=result, config={},
             path_client=S(send_goal_async=send),
             get_clock=lambda: S(now=lambda: S(to_msg=lambda: None, nanoseconds=0)),
         )

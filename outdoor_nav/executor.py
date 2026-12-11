@@ -28,7 +28,7 @@ from unique_identifier_msgs.msg import UUID
 
 from .http import ApiError, serve
 from .core.guidance import (RouteGuidance, validate_point, free_via_point, observed_obstacle,
-                            arrived_at_checkpoint, leg_goal_tolerance, distance)
+                            arrived_at_checkpoint, leg_goal_tolerance)
 from .core.tasks import TaskStore, TERMINAL, ProgressBudget
 from .core.scan_health import healthy_scan
 from rclpy.parameter import Parameter
@@ -625,15 +625,9 @@ class Executor(Node):
     async def guided_path(self, guidance, window, position, task_id):
         # Keep every station in the ordered window. Occupied stations are
         # handled explicitly by the collision-aware planner below.
-        path = await self.plan_guided_window(guidance, window, position, task_id)
-        if path is None and self.config.get("group_straight_legs", True):
-            # The long leg may only fail because its far goal is blocked; the
-            # stations on the way are still usable, so retry them one by one.
-            self.planner_failure = None
-            path = await self.plan_guided_window(guidance, window, position, task_id, group=False)
-        return path
+        return await self.plan_guided_window(guidance, window, position, task_id)
 
-    async def plan_guided_window(self, guidance, window, position, task_id, group=None):
+    async def plan_guided_window(self, guidance, window, position, task_id):
         """Join sensor-costmap NavFn legs into one continuous controller path.
 
         Explicit starts prevent every leg from being planned from the robot.
@@ -647,34 +641,16 @@ class Executor(Node):
         window = list(window)
         skipped = set()
         confirmed_skips = set()
-        group = self.config.get("group_straight_legs", True) if group is None else group
-        span = self.config.get("straight_leg_span_m", 8.0) if group else 0.
-        covered = -1
         for offset, index in enumerate(window):
-            if index <= covered:
-                continue
-            # One NavFn query can cover a straight run: per-station queries on
-            # empty ground returned 6.58 m for a 6.12 m line and occasionally a
-            # tiny step backwards. Gait boundaries, bends and turns still end a
-            # leg, and a failed long leg falls back to the station-by-station
-            # loop below on the next attempt.
-            last = index
-            while (span > 0 and last + 1 < len(guidance.points)
-                   and last + 1 not in guidance.checkpoints
-                   and distance(guidance.points[index], guidance.points[last + 1]) <= span):
-                if last + 1 in guidance.bends:
-                    last += 1
-                    break
-                last += 1
-            reference = guidance.points[last]
+            reference = guidance.points[index]
             point = reference
-            if last != len(guidance.points) - 1 and last not in guidance.checkpoints:
+            if index != len(guidance.points) - 1 and index not in guidance.checkpoints:
                 point = free_via_point(point, self.global_map)
             request = ComputePathToPose.Goal()
             request.goal.header = path.header
             request.goal.pose.position.x = point["x"]
             request.goal.pose.position.y = point["y"]
-            previous = guidance.points[max(0, last - 1)]
+            previous = guidance.points[max(0, index - 1)]
             heading = math.atan2(point["y"] - previous["y"], point["x"] - previous["x"])
             request.goal.pose.orientation.z = math.sin(heading / 2)
             request.goal.pose.orientation.w = math.cos(heading / 2)
@@ -698,14 +674,14 @@ class Executor(Node):
                 # A coincident destination still needs a path for final heading alignment.
                 leg = [request.start, *leg]
             usable = result.status == GoalStatus.STATUS_SUCCEEDED and len(leg) >= 2
-            if usable and last < len(guidance.points) - 1:
+            if usable and index < len(guidance.points) - 1:
                 end = leg[-1].pose.position
                 leg_tolerance = self.config.get("controller_goal_tolerance_m", .5)
                 # Dense stations can be closer than the controller's goal
                 # tolerance; reaching one still constitutes forward progress.
                 inside_tolerance = min(leg_tolerance, math.hypot(
                     reference['x']-position['x'], reference['y']-position['y']) / 2)
-                if last in guidance.checkpoints:
+                if index in guidance.checkpoints:
                     # Accept the planner's own goal tolerance: demanding half the
                     # boundary tolerance rejected normal NavFn shortcuts and
                     # stopped the robot right in front of the stairs.
@@ -719,9 +695,9 @@ class Executor(Node):
                 inside_goal = math.hypot(end.x-position["x"], end.y-position["y"]) <= inside_tolerance
                 forward = ((end.x-start["x"])*(reference["x"]-previous["x"])
                            + (end.y-start["y"])*(reference["y"]-previous["y"]))
-                usable = usable and not inside_goal and (last in guidance.bends or forward > 0)
-            if not usable and last in guidance.checkpoints:
-                self.planner_failure = f"Required gait boundary {last} has no path; refusing to skip it"
+                usable = usable and not inside_goal and (index in guidance.bends or forward > 0)
+            if not usable and index in guidance.checkpoints:
+                self.planner_failure = f"Required gait boundary {index} has no path; refusing to skip it"
                 return None
             if not usable:
                 now_s = self.get_clock().now().nanoseconds / 1e9
@@ -769,10 +745,9 @@ class Executor(Node):
             end = path.poses[-1].pose.position
             start = {"x": end.x, "y": end.y}
             if point != reference:
-                guidance.adjusted[last] = start
+                guidance.adjusted[index] = start
             else:
-                guidance.adjusted.pop(last, None)
-            covered = max(covered, last)
+                guidance.adjusted.pop(index, None)
             confirmed_skips.update(skipped)
             skipped.clear()
         # Intermediate leg-end orientations must not make the controller stop.
