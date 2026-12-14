@@ -6,9 +6,9 @@ from outdoor_nav.core.gait import GaitSchedule, FLAT, STAIRS
 from outdoor_nav.core.scan_health import acquisition_monotonic
 
 REF = [{'x':0.,'y':0.},{'x':3.,'y':0.},{'x':3.,'y':3.},{'x':6.,'y':3.}]
-INT = [dict(start_m=0.,end_m=3.,gait='flat',gait_code=FLAT),
-       dict(start_m=3.,end_m=6.,gait='stairs',gait_code=STAIRS),
-       dict(start_m=6.,end_m=9.,gait='flat',gait_code=FLAT)]
+INT = [dict(start_m=0.,end_m=3.,gait='flat'),
+       dict(start_m=3.,end_m=6.,gait='stairs'),
+       dict(start_m=6.,end_m=9.,gait='flat')]
 
 
 def test_gait_corner_cannot_be_cut_at_normal_waypoint_tolerance():
@@ -58,10 +58,10 @@ def test_task_tolerance_does_not_replace_controller_tolerance(tmp_path):
 
 def test_standing_mode_can_prepare_but_wrong_mode_cannot():
     from outdoor_nav.core.gait import chassis_prepared
-    body=dict(state=17,usage_mode=1,gait=4097,gait_output_enabled=True,
+    body=dict(ready_for_gait_change=True,gait="flat",gait_output_enabled=True,
               motion_feedback_age_s=.01,usage_mode_age_s=.01)
     assert chassis_prepared(body,.01)
-    assert not chassis_prepared(body|{'usage_mode':0},.01)
+    assert not chassis_prepared(body|{'ready_for_gait_change':False},.01)
     assert not chassis_prepared(body,2.)
 
 

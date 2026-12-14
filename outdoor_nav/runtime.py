@@ -27,7 +27,7 @@ from rclpy.qos import QoSProfile, qos_profile_sensor_data
 from rclpy.parameter import Parameter
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import Imu, LaserScan, PointCloud2
-from std_msgs.msg import String, UInt32
+from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 
 from .localization_policy import correction_pending
@@ -128,7 +128,7 @@ class OutdoorExecutor(Executor):
         ]
         self.gait_schedule = self.gait_task = None
         self.gait_logged = self.gait_requested_at = None
-        self.gait_pub = (self.create_publisher(UInt32, self.runtime["gait_output_topic"], 10)
+        self.gait_pub = (self.create_publisher(String, self.runtime["gait_output_topic"], 10)
                          if self.runtime.get("gait_switching_enabled", False) else None)
         self.path_pub = self.create_publisher(
             NavPath, "/navigation/execution_path", LATCHED
@@ -280,9 +280,7 @@ class OutdoorExecutor(Executor):
                 return
             now, body = time.monotonic(), self.chassis
             motion_age = body.get("motion_feedback_age_s")
-            mode_age = body.get("usage_mode_age_s")
             motion_age = motion_age if type(motion_age) in (float, int) else math.inf
-            mode_age = mode_age if type(mode_age) in (float, int) else math.inf
             received_age = now - self.chassis_at
             health = self.status(False)["health"]
             if not health.get('localization') or not health.get('tf', True):
@@ -303,7 +301,8 @@ class OutdoorExecutor(Executor):
                     guidance.source_stations[guidance.points.indices.index(i)] >=
                     route.station-guidance.checkpoint_tolerance), None)
             command, status = self.gait_schedule.tick(
-                position, now, body.get("gait"), max(motion_age, received_age), eligible,
+                position, now, body.get("gait"), motion_age + received_age, eligible,
+                motion_ready=body.get("ready") is True and eligible,
                 stopped=(self.stationary_since is not None
                          and now-self.stationary_since >= self.config["stop_hold_s"]
                          and now-self.velocity_at < self.config.get("localization_timeout_s", 3.0)),
@@ -313,8 +312,12 @@ class OutdoorExecutor(Executor):
                 flat_turn_station=(guidance.source_stations[guidance.points.indices.index(turn)]
                                    if turn is not None else None),
                 hold_flat=turn is not None and guidance.index == turn)
+            supported = body.get('supported_gaits')
+            if status['target_gait'] and (not isinstance(supported, list) or status['target_gait'] not in supported):
+                command = None
+                status.update(failed=True, confirmed=False, motion_allowed=False, reason='unsupported_gait')
             if command is not None:
-                self.gait_pub.publish(UInt32(data=command))
+                self.gait_pub.publish(String(data=command))
             self.tasks.update(task["task_id"], gait_status=status)
             self.log_gait(status, now, position)
             if not status["motion_allowed"]:
@@ -325,7 +328,7 @@ class OutdoorExecutor(Executor):
         recorder = getattr(self, "recorder", None)
         if recorder is None or not recorder.active:
             return
-        target, reason = status.get("target_code"), status.get("reason")
+        target, reason = status.get("target_gait"), status.get("reason")
         confirmed, failed = bool(status.get("confirmed")), bool(status.get("failed"))
         previous = getattr(self, "gait_logged", None)
         previous_target, previous_reason, previous_failed = previous or (None, None, False)
@@ -333,7 +336,7 @@ class OutdoorExecutor(Executor):
         waited = round(now - since, 2) if since is not None else None
         fields = {
             "target": target,
-            "actual": status.get("actual_code"),
+            "actual": status.get("actual_gait"),
             "station_m": status.get("route_progress_m"),
             "attempts": status.get("attempts"),
             "pose": {k: position.get(k) for k in ("x", "y", "yaw")},
@@ -409,11 +412,11 @@ class OutdoorExecutor(Executor):
         hacc = (self.geo.get('rtk') or {}).get('horizontal_accuracy_m')
         if type(hacc) not in (int,float) or not math.isfinite(hacc) or hacc <= 0:
             raise ValueError('RTK 定位精度数据不可用')
-        if self.chassis.get('gait') not in (4097, 12290):
+        if self.chassis.get('gait') != 'flat':
             raise ValueError('请先选择平地步态')
         if not chassis_prepared(self.chassis, time.monotonic()-self.chassis_at):
             raise ValueError('底盘状态未就绪：请确认导航模式、站立状态和反馈连接')
-        if self.chassis.get('gait') != 12290:
+        if self.chassis.get('ready') is not True:
             if self.heading_survey.phase in ('running', 'stopping'):
                 raise ValueError('导航平地步态已退出，校准停止')
             if self.gait_pub is None:
@@ -428,13 +431,13 @@ class OutdoorExecutor(Executor):
                 self.calibration_health()
                 if survey.phase == 'preparing':
                     now = time.monotonic()
-                    if self.chassis.get('gait') == 12290 and self.chassis.get('ready'):
+                    if self.chassis.get('gait') == 'flat' and self.chassis.get('ready') is True:
                         survey.points, survey.last_fix = [], None
                         survey.observe(self.geo)
                         survey.phase = 'running'
                         self.heading_progress = (0., now)
                     elif now-survey.started >= self.config['gait_switch_timeout_s']:
-                        raise ValueError('切换导航平地步态 12290 超时，未开始行走；请检查底盘状态')
+                        raise ValueError('切换导航平地步态超时，未开始行走；请检查底盘状态')
                     else:
                         if (self.velocity[0] > self.config['stopped_linear_mps']
                                 or self.velocity[1] > self.config['stopped_angular_rps']):
@@ -442,7 +445,7 @@ class OutdoorExecutor(Executor):
                         if forward_obstacle(self.scan, self.config['footprint_radius_m']):
                             raise ValueError('前方 2 米内有障碍，未开始校准')
                         if now-self.heading_gait_requested >= 1.:
-                            self.gait_pub.publish(UInt32(data=12290))
+                            self.gait_pub.publish(String(data='flat'))
                             self.heading_gait_requested = now
                         self.command_pub.publish(output)
                         return
@@ -493,11 +496,10 @@ class OutdoorExecutor(Executor):
             return True
         state = task.get("gait_status") or {}
         now = time.monotonic()
-        age = self.chassis.get("motion_feedback_age_s")
         return (state.get("motion_allowed") is True
-                and now-self.chassis_at < 1.
-                and type(age) in (float, int) and 0 <= age < 1.
-                and self.chassis.get("gait") == state.get("target_code")
+                and self.chassis.get('ready') is True
+                and chassis_prepared(self.chassis, now-self.chassis_at)
+                and self.chassis.get("gait") == state.get("target_gait")
                 and getattr(self, "active_controller", None) == self.controller_id()
                 and (self.gait_schedule is None or
                      self.gait_schedule.route.revision == getattr(self, "handled_route_revision", 0)))
@@ -679,7 +681,7 @@ class OutdoorExecutor(Executor):
             else None,
             chassis={
                 "gait": chassis.get("gait"),
-                "state": chassis.get("state"),
+                "posture": chassis.get("posture"),
                 "ready": chassis.get("ready"),
             },
             blockers=guard.get("blocked_reasons") or [],

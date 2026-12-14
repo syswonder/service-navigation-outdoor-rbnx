@@ -127,7 +127,7 @@ def test_gait_timeline_records_request_wait_timeout_and_recovery():
     recorder = FakeRecorder()
     node = S(recorder=recorder, gait_logged=None, gait_requested_at=None)
     position = {"x": 1., "y": 2., "yaw": .5}
-    base = dict(target_code=0x3003, actual_code=0x3002, route_progress_m=1.2,
+    base = dict(target_gait='stairs', actual_gait='flat', route_progress_m=1.2,
                 attempts=1, confirmed=False, failed=False,
                 reason="stopping_before_gait_switch")
 
@@ -135,15 +135,15 @@ def test_gait_timeline_records_request_wait_timeout_and_recovery():
     log_gait(node, {**base, "reason": "waiting_for_eligible_state"}, 2., position)
     log_gait(node, {**base, "reason": "gait_switch_timeout", "failed": True}, 3., position)
     log_gait(node, {**base, "reason": None, "confirmed": True,
-                    "actual_code": 0x3003}, 4., position)
+                    "actual_gait": 'stairs'}, 4., position)
     log_gait(node, {**base, "reason": None, "confirmed": True,
-                    "actual_code": 0x3003}, 5., position)
+                    "actual_gait": 'stairs'}, 5., position)
 
     kinds = [kind for kind, _ in recorder.events]
     assert kinds == ["gait_request", "gait_wait", "gait_timeout", "gait_ready"]
     timeout = recorder.events[2][1]
     assert timeout["reason"] == "gait_switch_timeout" and timeout["waited_s"] == 2.
-    assert timeout["target"] == 0x3003 and timeout["actual"] == 0x3002
+    assert timeout["target"] == 'stairs' and timeout["actual"] == 'flat'
     assert timeout["station_m"] == 1.2 and timeout["pose"] == {"x": 1., "y": 2., "yaw": .5}
     assert recorder.events[3][1]["waited_s"] == 3.
     assert node.gait_requested_at is None
@@ -154,6 +154,6 @@ def test_gait_timeline_is_silent_without_an_active_recording():
     recorder = FakeRecorder()
     recorder.active = False
     node = S(recorder=recorder, gait_logged=None, gait_requested_at=None)
-    scope["log_gait"](node, {"target_code": 0x3003, "reason": "stopping_before_gait_switch"},
+    scope["log_gait"](node, {"target_gait": 'stairs', "reason": "stopping_before_gait_switch"},
                       1., {"x": 0., "y": 0., "yaw": 0.})
     assert recorder.events == [] and node.gait_logged is None

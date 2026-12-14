@@ -9,6 +9,6 @@ def stairs_obstacle_off(gait_status, enabled=True):
     """
     if not enabled or not isinstance(gait_status, dict):
         return False
-    return gait_status.get("target_code") == 0x3003 and (
+    return gait_status.get("target_gait") == "stairs" and (
         gait_status.get("confirmed") or (gait_status.get("attempts") or 0) > 0
     )

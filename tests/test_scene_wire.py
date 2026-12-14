@@ -45,7 +45,7 @@ def test_generated_provider_handoff_and_cancel(nav, monkeypatch):
         cls, method, add, _ = resolve_servicer(contract, contracts)
         add(bind_user_handler(cls, method, handler)(), server)
         bound += 1
-    assert bound == 6
+    assert bound == 8
     port = server.add_insecure_port("127.0.0.1:0")
     server.start()
 
@@ -70,3 +70,19 @@ def test_generated_provider_handoff_and_cancel(nav, monkeypatch):
         assert nav.cancel(request_id)['state']=='canceling'
     finally:
         server.stop(0).wait()
+
+
+def test_optional_panel_operations_are_bounded_to_known_routes(monkeypatch):
+    from unittest.mock import Mock
+    manager = Mock()
+    manager.request.return_value = {'ok':True}
+    monkeypatch.setattr(bridge,'manager', manager)
+    assert not bridge.snapshot(SimpleNamespace(layer='tasks')).ok
+    assert not bridge.calibrate_heading(SimpleNamespace(request_json='{"action":"unexpected"}')).ok
+    manager.request.assert_not_called()
+    assert bridge.snapshot(SimpleNamespace(layer='local')).ok
+    manager.request.assert_called_with('/api/costmaps/local')
+    assert bridge.snapshot(SimpleNamespace(layer='cloud')).ok
+    manager.request.assert_called_with('/api/clouds')
+    assert bridge.calibrate_heading(SimpleNamespace(request_json='{"action":"prepare"}')).ok
+    manager.request.assert_called_with('/api/heading-calibration', {'action':'prepare'})

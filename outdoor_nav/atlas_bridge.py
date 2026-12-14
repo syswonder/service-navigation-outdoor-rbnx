@@ -33,7 +33,10 @@ CONTRACTS = {
 
 def resolve(config):
     config = {**config, "topic_remap": dict(config.get("topic_remap", {}))}
-    for role, contract in CONTRACTS.items():
+    contracts = dict(CONTRACTS)
+    if config.get('provider_ids', {}).get('chassis') or config.get('gait_switching_enabled'):
+        contracts['chassis'] = 'robonix/primitive/chassis/status'
+    for role, contract in contracts.items():
         if role in config["topic_remap"]:
             continue
         found = ATLAS.find_capability(
@@ -46,14 +49,16 @@ def resolve(config):
                 else "",
             ),
         )
-        if not found:
-            return None, "Missing provider for " + role
+        if len(found) != 1:
+            return None, "Expected one provider for " + role
         channel = service.connect_capability(
             found[0], contract_id=contract, transport="ros2"
         )
         if not channel.endpoint:
             channel.close()
             return None, "Provider endpoint is empty: " + role
+        if role == 'chassis':
+            config['provider_ids'] = {**config.get('provider_ids', {}), 'chassis':found[0].provider_id}
         previous = channels.get(role)
         if previous:
             previous.close()
@@ -63,8 +68,8 @@ def resolve(config):
         contract = "robonix/primitive/chassis/gait_in"
         found = ATLAS.find_capability(contract_id=contract, transport="ros2",
                                      provider_id=config.get("provider_ids", {}).get("chassis", ""))
-        if not found:
-            return None, "Missing provider for guarded gait input"
+        if len(found) != 1:
+            return None, "Expected one provider for guarded gait input"
         channel = service.connect_capability(found[0], contract_id=contract, transport="ros2")
         if not channel.endpoint:
             channel.close()
@@ -250,6 +255,31 @@ for name, handler, response in (
 
 service.grpc("robonix/service/navigation_outdoor/follow_reference/status")(grpc_handler(companion_status, FollowStatusPB))
 service.grpc("robonix/service/navigation_outdoor/follow_reference/cancel")(grpc_handler(companion_cancel, CancelPB))
+
+@service.grpc('robonix/service/navigation_outdoor/snapshot')
+def snapshot(req):
+    from outdoor_execution_pb2 import Snapshot_Response
+    try:
+        routes = {'global':'/api/costmaps/global', 'local':'/api/costmaps/local', 'cloud':'/api/clouds'}
+        if req.layer not in routes:
+            raise ValueError('Unknown snapshot layer')
+        return Snapshot_Response(ok=True, result_json=json.dumps(manager.request(routes[req.layer]), allow_nan=False))
+    except Exception as exc:
+        return Snapshot_Response(ok=False, detail=str(exc))
+
+
+@service.grpc('robonix/service/navigation_outdoor/calibrate_heading')
+def calibrate_heading(req):
+    from outdoor_execution_pb2 import CalibrateHeading_Response
+    try:
+        payload = json.loads(req.request_json)
+        if not isinstance(payload, dict) or payload.get('action') not in ('prepare','start','cancel'):
+            raise ValueError('Invalid calibration action')
+        result = manager.request('/api/heading-calibration', payload)
+        return CalibrateHeading_Response(ok=True, result_json=json.dumps(result, allow_nan=False))
+    except Exception as exc:
+        return CalibrateHeading_Response(ok=False, detail=str(exc))
+
 
 if __name__ == "__main__":
     service.run()

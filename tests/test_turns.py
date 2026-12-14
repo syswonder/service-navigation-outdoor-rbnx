@@ -61,12 +61,12 @@ def test_reference_deviation_does_not_jump_to_nearby_return_segment():
 
 def test_stairs_entry_waits_for_flat_corner_alignment_then_switches():
     reference=[p(0,0),p(4,0),p(4,4)]
-    intervals=[{'start_m':0.,'end_m':4.,'gait':'flat','gait_code':FLAT},
-               {'start_m':4.,'end_m':8.,'gait':'stairs','gait_code':STAIRS}]
+    intervals=[{'start_m':0.,'end_m':4.,'gait':'flat'},
+               {'start_m':4.,'end_m':8.,'gait':'stairs'}]
     schedule=GaitSchedule(reference,intervals)
     for position in [p(3.1,0),p(3.9,0),p(4,0)]:
         command,status=schedule.tick(position,0.,FLAT,0.,True,stopped=True,flat_turn_station=4.)
-        assert command is None and status['target_code']==FLAT and status['motion_allowed']
+        assert command is None and status['target_gait']==FLAT and status['motion_allowed']
     command,status=schedule.tick(p(4,0),1.,FLAT,0.,True,stopped=True)
     assert command==STAIRS and not status['motion_allowed']
     assert schedule.tick(p(4,0),1.1,STAIRS,0.,True,stopped=True)[1]['motion_allowed']

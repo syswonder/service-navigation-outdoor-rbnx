@@ -5,19 +5,16 @@ import math
 
 from .guidance import distance, projection, gait_boundary_points, insert_checkpoints
 
-FLAT = 0x3002
-STAIRS = 0x3003
-RAW_GAITS = {"flat": (0x1001, FLAT), "stairs": (0x1003, STAIRS)}
+FLAT = 'flat'
+STAIRS = 'stairs'
 
 
 def chassis_prepared(body, received_age):
-    """Mode and feedback permit a gait request; actual gait gates velocity later."""
-    ages = ((received_age, 1.), (body.get("motion_feedback_age_s"), 1.),
-            (body.get("usage_mode_age_s"), 3.))
-    return (body.get("state") == 17 and body.get("usage_mode") == 1
-            and body.get("gait_output_enabled") is True
-            and all(type(age) in (int, float) and math.isfinite(age) and 0 <= age < limit
-                    for age, limit in ages))
+    """Gait changes and motion have distinct preconditions."""
+    age = body.get('motion_feedback_age_s')
+    return (body.get('ready_for_gait_change') is True and body.get('gait_output_enabled') is True
+            and type(age) in (int, float) and 0 <= age < 1.
+            and 0 <= received_age < 1. and age + received_age < 1.)
 
 
 def route_length(reference):
@@ -37,14 +34,11 @@ def validate_intervals(reference, intervals):
         if not 0 <= a < b <= total + 1e-6 or a < previous - 1e-6:
             raise ValueError("Gait intervals must follow the submitted route arc length")
         gait, code = raw.get("gait"), raw.get("gait_code")
-        if gait not in (*RAW_GAITS, "unknown"):
+        if gait not in (FLAT, STAIRS, "unknown"):
             raise ValueError("Unknown gait annotation")
         if code is not None and (type(code) is not int or not 0 <= code <= 0xffffffff):
             raise ValueError("Invalid actual gait code")
-        if gait in RAW_GAITS and code not in RAW_GAITS[gait]:
-            raise ValueError("Gait label and recorded code disagree")
-        if gait == "unknown" and any(code in codes for codes in RAW_GAITS.values()):
-            raise ValueError("Known gait code cannot be labelled unknown")
+        # Raw codes are survey provenance only. The map provider checks its own code table.
         previous = b
         result.append({**deepcopy(raw), "start_m": float(a), "end_m": float(b)})
     return result
@@ -164,11 +158,11 @@ class GaitSchedule:
                 return FLAT if item["gait"] == "flat" else None
         return None
 
-    def tick(self, position, now, actual, feedback_age_s, eligible, stopped=False, timeout_s=5., prepare_timeout_s=15., rotating=False, flat_turn_station=None, hold_flat=False):
+    def tick(self, position, now, actual, feedback_age_s, eligible, stopped=False, timeout_s=5., prepare_timeout_s=15., rotating=False, flat_turn_station=None, hold_flat=False, motion_ready=True):
         station = self.route.update(position, now)
         if not self.route.ready:
             self.switch_started = self.prepare_started = None
-            return None, dict(automatic=True, target_code=self.target, actual_code=actual,
+            return None, dict(automatic=True, target_gait=self.target, actual_gait=actual,
                              confirmed=False, feedback_fresh=False, attempts=self.attempts,
                              route_progress_m=station, reason='route_position_unconfirmed',
                              failed=False, motion_allowed=False, local_avoidance_enabled=self.target != STAIRS,
@@ -203,7 +197,7 @@ class GaitSchedule:
             self.target, self.last_sent, self.attempts = target, -math.inf, 0
             self.switch_started = self.prepare_started = None
         fresh = math.isfinite(feedback_age_s) and 0 <= feedback_age_s < 1.
-        confirmed = target is not None and fresh and actual == target
+        confirmed = target is not None and fresh and actual == target and motion_ready is True
         if confirmed:
             self.switch_started = self.prepare_started = None
         elif self.prepare_started is None:
@@ -228,7 +222,7 @@ class GaitSchedule:
                   "waiting_for_eligible_state" if not eligible else
                   "gait_feedback_stale" if not fresh else "gait_not_confirmed_retrying")
         return command, {
-            "automatic": True, "target_code": target, "actual_code": actual,
+            "automatic": True, "target_gait": target, "actual_gait": actual,
             "confirmed": confirmed, "feedback_fresh": fresh, "attempts": self.attempts,
             "route_progress_m": station, "reason": reason,
             "failed": self.failed, "motion_allowed": confirmed and not self.failed,

@@ -19,7 +19,7 @@ DEFAULTS = {
     "float_arrival_m": 1.0,
     "max_speed_mps": 0.4,
     "max_angular_speed_rps": 0.4,
-    "min_angular_speed_rps": 0.1,
+    "min_angular_speed_rps": 0.0,
     "footprint_radius_m": 0.6,
     "cloud_min_height_m": -0.3,
     "cloud_max_height_m": 0.7,
@@ -59,7 +59,7 @@ DEFAULTS = {
     "heading_source": "wit_imu",
 }
 TOPICS = {
-    "cloud": "/airy_201/points",
+    "cloud": "/outdoor/points",
     "scan": "/outdoor/scan",
     "odom": "/outdoor/odom",
     "localization": "/outdoor/localization",
@@ -169,7 +169,7 @@ def validate(config, base=None):
         raise ValueError("gait_switching_enabled must be boolean")
     gait_output = topic(config.get("gait_output_topic", "/robonix/nomotion/outdoor_gait"))
     if gait_output in (*bindings.values(), output, "/GAIT"):
-        raise ValueError("Gait requests need a separate guarded UInt32 output topic")
+        raise ValueError("Gait requests need a separate guarded semantic String output topic")
     grid = config.get(
         "global_grid",
         {

@@ -15,7 +15,7 @@ from geometry_msgs.msg import Twist, TransformStamped
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import PointCloud2, PointField
 from sensor_msgs_py import point_cloud2
-from std_msgs.msg import Header, String, UInt32
+from std_msgs.msg import Header, String
 from tf2_msgs.msg import TFMessage
 from outdoor_nav.manager import RuntimeManager
 
@@ -29,7 +29,7 @@ class Sensors(Node):
         super().__init__('field_smoke_virtual_sensors')
         self.x=self.v=self.at=0.
         self.enabled=False
-        self.gait=0x3002
+        self.gait='flat'
         self.pending=None
         self.ignore_gait=False
         self.requests=[]
@@ -40,7 +40,7 @@ class Sensors(Node):
         self.tf=self.create_publisher(TFMessage,'/field_smoke/tf',10)
         self.cloud=self.create_publisher(PointCloud2,'/field_smoke/cloud',10)
         self.create_subscription(Twist,OUTPUT,self.command,10)
-        self.create_subscription(UInt32,'/field_smoke/gait',self.switch,10)
+        self.create_subscription(String,'/field_smoke/gait',self.switch,10)
         self.fields=[PointField(name=n,offset=i*4,datatype=PointField.FLOAT32,count=1) for i,n in enumerate(('x','y','z'))]
         self.create_timer(.05,self.tick)
 
@@ -76,7 +76,7 @@ class Sensors(Node):
                 'origin_wgs84':ORIGIN,'map_offset_xy_m':[0.,0.],'antenna_xy_m':[0.,0.],
                 'reference_point':'base_link',
                 'map_id':'synthetic-field','version':'f'*16}})))
-        self.chassis.publish(String(data=json.dumps({'ready':True,'state':17,'usage_mode':1,
+        self.chassis.publish(String(data=json.dumps({'ready':True,'ready_for_gait_change':True,'supported_gaits':['flat','stairs'],
             'gait':self.gait,'motion_feedback_age_s':0.,'usage_mode_age_s':0.,'gait_output_enabled':True})))
         rays=[(7.5*math.cos(i*math.pi/180),7.5*math.sin(i*math.pi/180),0.) for i in range(360)]
         # A visible synthetic step lies on the reference; stairs must not invoke obstacle detours.
@@ -117,8 +117,8 @@ try:
     wait(lambda:manager.request('/api/status')['ready'],10)
     request={'frame_id':'map','map_id':'synthetic-field','version':'f'*16,'origin_wgs84':ORIGIN,
         'reference_path':[{'x':0.,'y':0.},{'x':3.,'y':0.}],'goal':{'x':3.,'y':0.},'request_id':'d'*32,
-        'intervals':[{'start_m':0.,'end_m':1.2,'gait':'stairs','gait_code':0x1003},
-                     {'start_m':1.2,'end_m':3.,'gait':'flat','gait_code':0x1001}]}
+        'intervals':[{'start_m':0.,'end_m':1.2,'gait':'stairs'},
+                     {'start_m':1.2,'end_m':3.,'gait':'flat'}]}
     manager.request('/api/tasks',request)
     modes=set()
     def arrived():
@@ -130,12 +130,12 @@ try:
     assert sensors.requests and all(abs(r['speed'])<=.03 for r in sensors.requests),sensors.requests
     assert not sensors.moved_without_confirmation
     assert modes=={True,False},modes
-    assert {r['target'] for r in sensors.requests}=={0x3002,0x3003}
+    assert {r['target'] for r in sensors.requests}=={'flat','stairs'}
     report.update(arrival=first['state'],avoidance_paused_and_restored=True,stopped_before_switch=True)
     sensors.ignore_gait=True
     start=sensors.x
     request.update(request_id='e'*32,reference_path=[{'x':start,'y':0.},{'x':start+3.,'y':0.}],
-        goal={'x':start+3.,'y':0.},intervals=[{'start_m':0.,'end_m':3.,'gait':'stairs','gait_code':0x1003}])
+        goal={'x':start+3.,'y':0.},intervals=[{'start_m':0.,'end_m':3.,'gait':'stairs'}])
     manager.request('/api/tasks',request)
     def failed():
         task=manager.request('/api/status')['task']

@@ -23,3 +23,7 @@ capabilities:
     transport: [grpc, mcp]
   - name: robonix/service/navigation_outdoor/costmap
     transport: ros2
+  - name: robonix/service/navigation_outdoor/snapshot
+    transport: grpc
+  - name: robonix/service/navigation_outdoor/calibrate_heading
+    transport: grpc

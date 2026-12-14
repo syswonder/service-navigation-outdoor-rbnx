@@ -12,8 +12,8 @@ def p(x,y): return dict(x=x,y=y)
 
 def test_relocation_needs_separate_fresh_fixes_and_rearms_corner():
     path = [p(0,0),p(10,0),p(10,10)]
-    intervals = [dict(start_m=0,end_m=10,gait_code=FLAT,gait='flat'),
-                 dict(start_m=10,end_m=20,gait_code=STAIRS,gait='stairs')]
+    intervals = [dict(start_m=0,end_m=10,gait='flat'),
+                 dict(start_m=10,end_m=20,gait='stairs')]
     g = RouteGuidance(path,path[0],path[-1],turn_degrees=55)
     schedule = GaitSchedule(path,intervals,max_speed=.4)
     def tick(x,y,t,actual=STAIRS,stamp=None):
