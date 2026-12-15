@@ -19,7 +19,7 @@ properties:
         x-provider: robonix/service/localization/status
       chassis:
         type: string
-        x-provider: robonix/primitive/chassis/gait_in
+        x-provider: robonix/primitive/chassis/status
   topic_remap:
     type: object
     description: Absolute ROS topics; explicit values override Atlas. Roles cloud, scan, odom, localization, chassis, tf, tf_static. localization is resolved from the selected localization service unless explicitly bound.
@@ -57,7 +57,7 @@ properties:
   gait_output_topic:
     type: string
     default: /robonix/nomotion/outdoor_gait
-    description: UInt32 request topic; when enabled and omitted, resolve the selected chassis gait_in capability.
+    description: Semantic String request topic (flat or stairs); when enabled and omitted, resolve the selected chassis gait_in capability.
   global_grid:
     type: object
     description: Sensor-only map extent; origin, width/height and resolution are in metres. Optional rolling keeps the global sensor window around the robot. No static mask.

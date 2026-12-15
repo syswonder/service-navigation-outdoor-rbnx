@@ -106,7 +106,7 @@ def test_runtime_confirmation_cancel_and_imu_loss_never_leave_motion_output():
     twist = lambda:S(linear=S(x=0.), angular=S(z=0.))
     scope = dict(math=math, time=time, threading=threading, Twist=twist,
                  TERMINAL=TERMINAL, forward_obstacle=forward_obstacle,
-                 chassis_prepared=chassis_prepared, UInt32=lambda **kwargs:S(**kwargs))
+                 chassis_prepared=chassis_prepared, String=lambda **kwargs:S(**kwargs))
     exec(compile(ast.Module(body=methods, type_ignores=[]), '<runtime>', 'exec'), scope)
     outputs=[]
     gaits=[]
@@ -117,7 +117,7 @@ def test_runtime_confirmation_cancel_and_imu_loss_never_leave_motion_output():
         config={'stop_hold_s':1., 'footprint_radius_m':.6, 'max_speed_mps':.4,
                 'stopped_linear_mps':.1, 'stopped_angular_rps':.06, 'controller_patience_s':60., 'gait_switch_timeout_s':8.},
         status=lambda *_:dict(ready=True, not_ready_reasons=[]),
-        chassis={'gait':4097, 'state':17, 'usage_mode':1, 'gait_output_enabled':True,
+        chassis={'gait':'flat', 'ready_for_gait_change':True, 'gait_output_enabled':True,
                  'motion_feedback_age_s':0., 'usage_mode_age_s':0., 'ready':False},
         chassis_at=time.monotonic(), gait_pub=S(publish=lambda msg:gaits.append(msg.data)), velocity=(0.,0.),
         scan=S(header=S(stamp=S(sec=1,nanosec=0)), ranges=[math.inf]*11,
@@ -130,7 +130,7 @@ def test_runtime_confirmation_cancel_and_imu_loss_never_leave_motion_output():
     n.calibration_request({'action':'start','token':token})
     assert not outputs
     n.calibration_tick()
-    assert gaits == [12290] and outputs[-1] == (0.,0.)
+    assert gaits == ['flat'] and outputs[-1] == (0.,0.)
     assert n.heading_survey.phase == 'preparing'
     n.heading_survey.started -= 9
     n.calibration_tick()
@@ -138,7 +138,7 @@ def test_runtime_confirmation_cancel_and_imu_loss_never_leave_motion_output():
     assert outputs[-1] == (0.,0.)
     token=n.calibration_request({'action':'prepare', 'distance_m':12})['token']
     n.calibration_request({'action':'start','token':token})
-    n.chassis.update(gait=12290, ready=True)
+    n.chassis.update(gait='flat', ready=True)
     n.calibration_tick()
     assert n.heading_survey.target == 12
     assert outputs[-1] == (.4,0.)

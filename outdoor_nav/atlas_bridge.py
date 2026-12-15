@@ -33,7 +33,10 @@ CONTRACTS = {
 
 def resolve(config):
     config = {**config, "topic_remap": dict(config.get("topic_remap", {}))}
-    for role, contract in CONTRACTS.items():
+    contracts = dict(CONTRACTS)
+    if config.get('provider_ids', {}).get('chassis') or config.get('gait_switching_enabled'):
+        contracts['chassis'] = 'robonix/primitive/chassis/status'
+    for role, contract in contracts.items():
         if role in config["topic_remap"]:
             continue
         found = ATLAS.find_capability(
@@ -46,14 +49,16 @@ def resolve(config):
                 else "",
             ),
         )
-        if not found:
-            return None, "Missing provider for " + role
+        if len(found) != 1:
+            return None, "Expected one provider for " + role
         channel = service.connect_capability(
             found[0], contract_id=contract, transport="ros2"
         )
         if not channel.endpoint:
             channel.close()
             return None, "Provider endpoint is empty: " + role
+        if role == 'chassis':
+            config['provider_ids'] = {**config.get('provider_ids', {}), 'chassis':found[0].provider_id}
         previous = channels.get(role)
         if previous:
             previous.close()
@@ -63,8 +68,8 @@ def resolve(config):
         contract = "robonix/primitive/chassis/gait_in"
         found = ATLAS.find_capability(contract_id=contract, transport="ros2",
                                      provider_id=config.get("provider_ids", {}).get("chassis", ""))
-        if not found:
-            return None, "Missing provider for guarded gait input"
+        if len(found) != 1:
+            return None, "Expected one provider for guarded gait input"
         channel = service.connect_capability(found[0], contract_id=contract, transport="ros2")
         if not channel.endpoint:
             channel.close()

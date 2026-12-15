@@ -106,9 +106,13 @@ def submit(node, payload):
                 raise ApiError(409, "Unknown route gait; inspect the recording before execution")
             if not getattr(node, "runtime", {}).get("gait_switching_enabled", False):
                 raise ApiError(503, "Automatic gait switching is not configured")
-            if (node.config.get("require_chassis_ready", False)
-                    and not getattr(node, "chassis", {}).get("gait_output_enabled", False)):
-                raise ApiError(503, "Chassis gait output is not armed")
+            if node.config.get('require_chassis_ready', False):
+                chassis = getattr(node, 'chassis', {})
+                if chassis.get('gait_output_enabled') is not True:
+                    raise ApiError(503, 'Chassis gait output is not armed')
+                supported = chassis.get('supported_gaits')
+                if not isinstance(supported, list) or any(i['gait'] not in supported for i in metadata['intervals']):
+                    raise ApiError(409, 'Chassis does not support the requested route gait')
         if not status["ready"]:
             raise ApiError(503, "Navigation is not ready")
         with node.tasks.lock:

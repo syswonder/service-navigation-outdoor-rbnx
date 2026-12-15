@@ -18,7 +18,7 @@ from std_msgs.msg import String
 
 class Watchdog(Node):
     def __init__(self):
-        super().__init__("lynx_command_watchdog")
+        super().__init__("outdoor_command_watchdog")
         self.declare_parameter("robot_config", "")
         self.declare_parameter("diagnostic", False)
         self.diagnostic = self.get_parameter("diagnostic").value

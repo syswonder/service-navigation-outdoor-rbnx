@@ -34,7 +34,7 @@ def test_filter_ceiling_and_non_finite_points():
 
 def test_stairs_only_suppress_after_a_request():
     assert not stairs_obstacle_off(None)
-    assert not stairs_obstacle_off({"target_code": 0x3002, "attempts": 3})
-    assert stairs_obstacle_off({"target_code": 0x3003, "attempts": 1})
-    assert stairs_obstacle_off({"target_code": 0x3003, "confirmed": True})
-    assert not stairs_obstacle_off({"target_code": 0x3003, "attempts": 1}, enabled=False)
+    assert not stairs_obstacle_off({"target_gait": 'flat', "attempts": 3})
+    assert stairs_obstacle_off({"target_gait": 'stairs', "attempts": 1})
+    assert stairs_obstacle_off({"target_gait": 'stairs', "confirmed": True})
+    assert not stairs_obstacle_off({"target_gait": 'stairs', "attempts": 1}, enabled=False)

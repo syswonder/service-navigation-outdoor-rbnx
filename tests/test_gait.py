@@ -9,9 +9,9 @@ from outdoor_nav.requests import submit
 
 REFERENCE = [{"x":0., "y":0.}, {"x":20., "y":0.}]
 INTERVALS = [
-    {"start_m":0., "end_m":5., "gait":"flat", "gait_code":0x1001},
-    {"start_m":5., "end_m":10., "gait":"stairs", "gait_code":0x1003},
-    {"start_m":10., "end_m":20., "gait":"flat", "gait_code":FLAT},
+    {"start_m":0., "end_m":5., "gait":"flat"},
+    {"start_m":5., "end_m":10., "gait":"stairs"},
+    {"start_m":10., "end_m":20., "gait":"flat"},
 ]
 ORIGIN = {"latitude":30., "longitude":120.}
 
@@ -27,16 +27,16 @@ def test_rotation_keeps_the_stairs_gait():
     state = tick(schedule, 4., 2., STAIRS)[1]
     assert state["confirmed"] and state["motion_allowed"]
     command, state = tick(schedule, 6., 3., STAIRS, rotating=True)
-    assert state["target_code"] == STAIRS and not state["rotation_hold"]
+    assert state["target_gait"] == STAIRS and not state["rotation_hold"]
     assert state["motion_allowed"] or command is not None
     for index in range(4):
         state = tick(schedule, 6., 3. + index, STAIRS, rotating=True)[1]
-        assert state["target_code"] == STAIRS and state["confirmed"]
+        assert state["target_gait"] == STAIRS and state["confirmed"]
 
 
 def test_one_meter_before_and_exact_boundary():
     schedule = GaitSchedule(REFERENCE, INTERVALS)
-    assert tick(schedule, 3.99)[1]["target_code"] == FLAT
+    assert tick(schedule, 3.99)[1]["target_gait"] == FLAT
     assert tick(schedule, 4.)[0] == STAIRS
     tick(schedule, 5., .5, STAIRS)
     assert tick(schedule, 9.5, 1., STAIRS)[1]["confirmed"]
@@ -65,30 +65,30 @@ def test_unsafe_state_does_not_publish_and_unknown_is_not_guessed():
     assert tick(schedule, 5., eligible=False)[1]["reason"] == "waiting_for_eligible_state"
     unknown = GaitSchedule(REFERENCE, [{"start_m":0., "end_m":20., "gait":"unknown", "gait_code":None}])
     assert tick(unknown, 5.)[0] is None
-    assert tick(unknown, 5.)[1]["target_code"] is None
+    assert tick(unknown, 5.)[1]["target_gait"] is None
     assert tick(GaitSchedule(REFERENCE, []), 0.)[0] is None
 
 
 def test_reverse_route_and_start_inside_stairs():
     reverse = GaitSchedule(list(reversed(REFERENCE)), INTERVALS)
     assert reverse.tick({"x":16., "y":0.},0.,FLAT,0.,True,stopped=True)[0] == STAIRS
-    inside = GaitSchedule(REFERENCE, [{"start_m":0., "end_m":3., "gait":"stairs", "gait_code":STAIRS},
-                                     {"start_m":3., "end_m":20., "gait":"flat", "gait_code":FLAT}])
+    inside = GaitSchedule(REFERENCE, [{"start_m":0., "end_m":3., "gait":"stairs"},
+                                     {"start_m":3., "end_m":20., "gait":"flat"}])
     assert tick(inside,0.)[0] == STAIRS
     assert tick(inside,3.,.5,STAIRS)[0] == FLAT
 
 
 def test_nearby_stairs_merge_and_parallel_road_does_not_skip_progress():
     intervals = [
-        {"start_m":0., "end_m":2., "gait":"flat", "gait_code":FLAT},
-        {"start_m":2., "end_m":4., "gait":"stairs", "gait_code":STAIRS},
-        {"start_m":4., "end_m":5., "gait":"flat", "gait_code":FLAT},
-        {"start_m":5., "end_m":7., "gait":"stairs", "gait_code":STAIRS},
-        {"start_m":7., "end_m":20., "gait":"flat", "gait_code":FLAT},
+        {"start_m":0., "end_m":2., "gait":"flat"},
+        {"start_m":2., "end_m":4., "gait":"stairs"},
+        {"start_m":4., "end_m":5., "gait":"flat"},
+        {"start_m":5., "end_m":7., "gait":"stairs"},
+        {"start_m":7., "end_m":20., "gait":"flat"},
     ]
     schedule = GaitSchedule(REFERENCE, intervals)
     assert schedule.stairs == [[1.,7.]]
-    assert tick(schedule,4.5,actual=STAIRS)[1]["target_code"] == STAIRS
+    assert tick(schedule,4.5,actual=STAIRS)[1]["target_gait"] == STAIRS
     route = RouteStation([{"x":0.,"y":0.},{"x":20.,"y":0.},{"x":20.,"y":1.},{"x":0.,"y":1.}])
     assert route.update({"x":5.,"y":1.}) == 5.
     assert route.update({"x":4.,"y":0.}) == 4.
@@ -108,15 +108,15 @@ def test_sensor_approach_is_validated_and_stairs_shift_with_its_length():
     node,_=task_node()
     reference=[{'x':-3.,'y':0.},{'x':0.,'y':0.},{'x':0.,'y':5.},{'x':0.,'y':8.}]
     payload={**request(),'reference_path':reference,'goal':reference[-1], 'intervals':[
-        {'start_m':0.,'end_m':3.,'gait':'flat','gait_code':FLAT,'grade':'unknown',
+        {'start_m':0.,'end_m':3.,'gait':'flat','grade':'unknown',
          'source_kind':'sensor_approach','sources':[],'requires_sensor_validation':True},
-        {'start_m':3.,'end_m':8.,'gait':'flat','gait_code':0x1001},
-        {'start_m':8.,'end_m':11.,'gait':'stairs','gait_code':0x1003}]}
+        {'start_m':3.,'end_m':8.,'gait':'flat'},
+        {'start_m':8.,'end_m':11.,'gait':'stairs'}]}
     task=submit(node,payload)
     assert task['intervals'][0]['source_kind']=='sensor_approach'
     schedule=GaitSchedule(task['reference_path'],task['intervals'])
     assert schedule.stairs==[[7.,11.]]
-    assert schedule.tick({'x':-3.,'y':0.},0.,FLAT,0.,True,stopped=True)[1]['target_code']==FLAT
+    assert schedule.tick({'x':-3.,'y':0.},0.,FLAT,0.,True,stopped=True)[1]['target_gait']==FLAT
 
 
 def task_node():
@@ -172,8 +172,8 @@ def test_worker_stops_until_actual_feedback_and_controller_match(monkeypatch):
     node.stopping = False
     node.raw_received = 100.
     node.raw_command = SimpleNamespace(linear=SimpleNamespace(x=0.), angular=SimpleNamespace(z=0.))
-    node.chassis = {"state":17,"gait":FLAT,"usage_mode":1,"motion_feedback_age_s":.01,
-                    "usage_mode_age_s":.01,"gait_output_enabled":True}
+    node.chassis = {"ready":True,"gait":FLAT,"ready_for_gait_change":True,"motion_feedback_age_s":.01,
+                    "supported_gaits":[FLAT,STAIRS],"gait_output_enabled":True}
     node.chassis_at = 100.
     node.status = lambda *_: {"health":{"chassis":True,"localization":True,"motion_enabled":True}}
     monkeypatch.setattr(runtime.time,"monotonic",lambda:100.1)

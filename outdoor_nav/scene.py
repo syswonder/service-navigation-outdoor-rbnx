@@ -5,8 +5,6 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -62,6 +60,33 @@ class AtlasExecution:
             return client.cancel(run_id)
 
 
+class AtlasChassis:
+    def __init__(self, provider_id):
+        self.provider_id = provider_id
+
+    def control(self, action, value):
+        import chassis_pb2
+        import grpc
+        import robonix_contracts_pb2_grpc as contracts
+        from robonix_api import ATLAS
+
+        method = {'mode': 'SetMode', 'gait': 'SetGait', 'posture': 'SetPosture'}[action]
+        contract = 'robonix/primitive/chassis/set_' + action
+        found = ATLAS.find_unique_capability(contract_id=contract, provider_id=self.provider_id, transport='grpc')
+        ref = ATLAS.connect_capability(consumer_id='outdoor_scene', provider_id=found.provider_id,
+                                       contract_id=contract, transport='grpc')
+        try:
+            with grpc.insecure_channel(ref.endpoint, options=[('grpc.enable_http_proxy', 0)]) as channel:
+                stub = getattr(contracts, 'RobonixPrimitiveChassis' + method + 'Stub')(channel)
+                request = getattr(chassis_pb2, method + '_Request')(value=value)
+                result = getattr(stub, method)(request, timeout=11)
+                return {'ok': result.confirmed, 'detail': result.detail}
+        except grpc.RpcError as error:
+            raise ApiError(503, 'Chassis did not confirm the request') from error
+        finally:
+            ref.close()
+
+
 class AtlasLocalization:
     def __init__(self, config_path, provider_id="localization_outdoor"):
         self.config_path, self.provider_id = Path(config_path), provider_id
@@ -95,7 +120,7 @@ class AtlasLocalization:
 class SceneNavigation:
     def __init__(self, run_dir="rbnx-build/scene_requests", execution=None, policy=None,
                  execution_enabled=False, localization_config_path=None, navigation_http_url=None,
-                 chassis_script_path=None):
+                 chassis_provider_id=None):
         if navigation_http_url is not None:
             address = urlsplit(navigation_http_url)
             if (address.scheme != 'http' or address.hostname not in ('127.0.0.1', 'localhost', '::1')
@@ -103,7 +128,7 @@ class SceneNavigation:
                     or address.path not in ('', '/')):
                 raise ValueError('navigation_http_url must be a local HTTP origin')
         self.navigation_http_url = navigation_http_url.rstrip('/') if navigation_http_url else None
-        self.chassis_script_path = chassis_script_path
+        self.chassis = AtlasChassis(chassis_provider_id) if chassis_provider_id else None
         self.current_map = None
         self.map_reference_point = "base_link"
         self.localization_log = None
@@ -117,17 +142,13 @@ class SceneNavigation:
         self.policy = {"fixed_arrival_m": 3.0, "float_arrival_m": 3.0, **(policy or {})}
 
     def control_chassis(self, payload):
-        if not self.execution_enabled or not self.chassis_script_path:
-            raise ValueError("此部署未启用底盘控制")
-        action, value = payload.get("action"), payload.get("value")
-        if action == "mode" and type(value) is int and value in (0, 1):
-            args = ["--mode", str(value)]
-        elif action == "gait" and value in ("flat", "stairs"):
-            args = ["--gait", value]
-        elif action in ("stand", "crouch") and value is None:
-            args = ["--" + action]
-        else:
-            raise ValueError("请选择有效的底盘模式、步态或站起操作")
+        if not self.execution_enabled or not self.chassis:
+            raise ValueError('Manual chassis control is not enabled')
+        action, value = payload.get('action'), payload.get('value')
+        if action in ('stand', 'crouch') and value is None:
+            action, value = 'posture', action
+        if action not in ('mode', 'gait', 'posture') or not isinstance(value, str):
+            raise ValueError('Invalid chassis action')
         with self.lock:
             current = self.execution.status()
             if current.get('heading_calibration', {}).get('active'):
@@ -135,15 +156,11 @@ class SceneNavigation:
             task = current.get("task") or {}
             if task.get("state") in ("accepted", "planning", "navigating", "replanning", "canceling"):
                 raise ValueError("请先取消导航，等待任务结束后再操作底盘")
-            try:
-                result = subprocess.run(
-                    [sys.executable, self.chassis_script_path, *args, "--timeout", "8"],
-                    capture_output=True, text=True, timeout=10,
-                )
-            except subprocess.TimeoutExpired as error:
-                raise ValueError("底盘操作超时，尚未确认切换成功") from error
-            detail = (result.stdout + result.stderr).strip()
-            return {"ok": result.returncode == 0, "detail": detail or "底盘未返回操作结果"}
+            state = current.get('chassis') or {}
+            allowed = (state.get('manual_controls') or {}).get(action)
+            if current.get('error') or state.get('fresh') is not True or not isinstance(allowed, list) or value not in allowed:
+                raise ValueError('Chassis feedback stale or operation not supported')
+            return self.chassis.control(action, value)
 
     def calibrate_heading(self, payload):
         if not self.execution_enabled or not self.navigation_http_url:
@@ -222,6 +239,8 @@ class SceneNavigation:
             and reference.get("reference_point") == self.map_reference_point
         )
         value = {**value, "coordinate_reference_matches_map": matches}
+        if not self.chassis or not self.execution_enabled:
+            value['chassis'] = {**(value.get('chassis') or {}), 'manual_controls': {}}
         if not self.execution_enabled:
             value["ready"] = False
             value["not_ready_reasons"] = [*value.get("not_ready_reasons", []), "scene_execution_disabled"]

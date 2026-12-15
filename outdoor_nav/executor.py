@@ -429,7 +429,7 @@ class Executor(Node):
         """Hold zero translation until aligned; cancellation and readiness still gate output."""
         revision = getattr(self, 'handled_route_revision', 0)
         tolerance = self.config.get("align_yaw_tolerance_rad", math.radians(10))
-        min_w = self.config.get("min_angular_speed_rps", 0.1)
+        min_w = self.config.get("min_angular_speed_rps", 0.0)
         max_w = self.config.get("max_angular_speed_rps", 0.4)
         self.stopping = True
         self.align_override = None
