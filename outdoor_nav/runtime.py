@@ -20,10 +20,10 @@ from action_msgs.srv import CancelGoal
 from lifecycle_msgs.srv import GetState
 from rcl_interfaces.srv import SetParametersAtomically
 from rclpy.action import ActionClient, ActionServer, GoalResponse
-from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.clock import Clock, ClockType
 from rclpy.executors import MultiThreadedExecutor
-from rclpy.qos import QoSProfile, qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.parameter import Parameter
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import Imu, LaserScan, PointCloud2
@@ -62,6 +62,10 @@ class OutdoorExecutor(Executor):
         self.arrival_tolerance = 0.5
         self.diagnostic = False  # Output isolation is an explicit topic remap, not a readiness failure.
         self.group = ReentrantCallbackGroup()
+        # Keep the high-rate IMU stream away from the default callback group,
+        # where point-cloud preview and other callbacks can delay it.
+        self.imu_group = MutuallyExclusiveCallbackGroup()
+        self.cloud_group = MutuallyExclusiveCallbackGroup()
         self.steady = Clock(clock_type=ClockType.STEADY_TIME)
         self.tf = Buffer()
         # Pose readiness needs current transforms; a long queue can keep this
@@ -140,7 +144,8 @@ class OutdoorExecutor(Executor):
             else None
         )
         # The writer thread owns encoding and disk I/O; callbacks only cache.
-        self.imu_samples = collections.deque(maxlen=1000)
+        # 50 s of 100 Hz IMU data; the recorder drains this at state_hz.
+        self.imu_samples = collections.deque(maxlen=5000)
         self.scan_recorded_at = -math.inf
         self.safe_command, self.safe_received = Twist(), 0.0
         self.odom_twist = (0.0, 0.0)
@@ -154,14 +159,20 @@ class OutdoorExecutor(Executor):
             (String, "/outdoor/command_status", self.on_guard, 10),
             (String, "/outdoor/chassis_status", self.on_chassis, 10),
             (LaserScan, "/outdoor/scan", self.on_scan, qos_profile_sensor_data),
-            (PointCloud2, "/outdoor/cloud_for_scan", self.on_cloud_preview,
-             qos_profile_sensor_data),
         ):
             self.create_subscription(kind, name, callback, qos)
+        # The preview parses and downsamples every cloud. Give it its own
+        # callback group so the 100 Hz IMU subscription is never queued behind it.
+        self.create_subscription(
+            PointCloud2, "/outdoor/cloud_for_scan", self.on_cloud_preview,
+            qos_profile_sensor_data, callback_group=self.cloud_group,
+        )
         if self.recorder is not None and self.record.get("imu_enabled", True):
             self.create_subscription(
                 Imu, self.record.get("imu_topic", "/wit_10axis/data"),
-                self.on_imu, qos_profile_sensor_data,
+                self.on_imu,
+                QoSProfile(depth=1000, reliability=ReliabilityPolicy.BEST_EFFORT),
+                callback_group=self.imu_group,
             )
         self.server = ActionServer(
             self,
@@ -598,10 +609,13 @@ class OutdoorExecutor(Executor):
             2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)
         )
         a, g = msg.linear_acceleration, msg.angular_velocity
+        stamp = msg.header.stamp
+        stamp_s = stamp.sec + stamp.nanosec * 1e-9
         self.imu_samples.append(
             (
                 time.time(),
                 time.monotonic(),
+                stamp_s,
                 a.x, a.y, a.z,
                 g.x, g.y, g.z,
                 roll, pitch, yaw,
@@ -615,12 +629,12 @@ class OutdoorExecutor(Executor):
         now = time.monotonic()
         samples = []
         while self.imu_samples:
-            t, mono, ax, ay, az, gx, gy, gz, roll, pitch, yaw = (
+            t, mono, stamp_s, ax, ay, az, gx, gy, gz, roll, pitch, yaw = (
                 self.imu_samples.popleft()
             )
             samples.append(
                 {
-                    "t": t, "mono": mono,
+                    "t": t, "mono": mono, "stamp_s": stamp_s,
                     "a": [ax, ay, az], "g": [gx, gy, gz],
                     "rpy": [roll, pitch, yaw],
                 }
