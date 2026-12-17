@@ -387,7 +387,20 @@ class Executor(Node):
             and time.monotonic() - (getattr(self, "align_received", 0.) if override is not None else self.raw_received)
             < (self.config["command_timeout_s"] if self.hardware else 0.5)
         )
-        self.command_pub.publish((override if override is not None else self.raw_command) if safe else Twist())
+        command = override if override is not None else self.raw_command
+        # A Nav2/velocity-smoother command below this dead-band is dropped,
+        # rather than lifted by the watchdog.  Corner alignment uses its own
+        # override and must not be filtered here.
+        if override is None:
+            deadband = self.config.get("nav2_angular_deadband_rps", 0.0)
+            if deadband > 0.0 and abs(command.angular.z) < deadband:
+                filtered = Twist()
+                filtered.linear.x, filtered.linear.y, filtered.linear.z = (
+                    command.linear.x, command.linear.y, command.linear.z)
+                filtered.angular.x, filtered.angular.y = (
+                    command.angular.x, command.angular.y)
+                command = filtered
+        self.command_pub.publish(command if safe else Twist())
 
     def path_obstruction(self, points, position):
         """Where the committed path meets an inflated costmap cell, if it does."""

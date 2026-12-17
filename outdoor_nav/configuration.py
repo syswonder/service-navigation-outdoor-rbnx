@@ -20,6 +20,7 @@ DEFAULTS = {
     "max_speed_mps": 0.4,
     "max_angular_speed_rps": 0.4,
     "min_angular_speed_rps": 0.0,
+    "nav2_angular_deadband_rps": 0.0,
     "footprint_radius_m": 0.6,
     "cloud_min_height_m": -0.3,
     "cloud_max_height_m": 0.7,
@@ -132,6 +133,7 @@ def validate(config, base=None):
         and 0 < policy["max_speed_mps"] <= 0.4
         and 0 < policy["max_angular_speed_rps"] <= 0.4
         and 0 <= policy["min_angular_speed_rps"] < policy["max_angular_speed_rps"]
+        and 0 <= policy["nav2_angular_deadband_rps"] < policy["max_angular_speed_rps"]
         and policy["cloud_min_height_m"] < policy["cloud_max_height_m"]
         and 0 <= policy["cloud_min_height_near_m"] <= policy["cloud_min_height_far_m"]
         and policy["cloud_height_ramp_m"] > 0

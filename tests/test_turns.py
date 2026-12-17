@@ -119,3 +119,29 @@ def test_rotation_obeys_normal_motion_gate(ready,canceled,fresh,allowed):
     scope={'time':S(monotonic=lambda:10.1),'Twist':Twist}
     method('safety_tick',scope)(node)
     assert (sent[-1].angular.z!=0.)==allowed
+
+
+def test_nav2_small_angular_commands_are_dropped_not_lifted():
+    command=Twist();command.linear.x=.2;command.angular.z=.1
+    sent=[]
+    node=S(align_override=None,stopping=False,owner='task',
+           tasks=S(snapshot=lambda *a,**k:{'cancel_requested':False,'state':'navigating'}),
+           status=lambda *a:{'ready':True},motion_allowed=lambda t:True,hardware=True,
+           config={'command_timeout_s':.5,'nav2_angular_deadband_rps':.15},
+           raw_command=command,raw_received=10.,command_pub=S(publish=sent.append))
+    scope={'time':S(monotonic=lambda:10.1),'Twist':Twist}
+    method('safety_tick',scope)(node)
+    assert sent[-1].angular.z==0. and sent[-1].linear.x==.2
+
+
+def test_corner_alignment_override_is_not_nav2_deadband_filtered():
+    command=Twist();command.angular.z=.05
+    sent=[]
+    node=S(align_override=command,align_received=10.,stopping=False,owner='task',
+           tasks=S(snapshot=lambda *a,**k:{'cancel_requested':False,'state':'navigating'}),
+           status=lambda *a:{'ready':True},motion_allowed=lambda t:True,hardware=True,
+           config={'command_timeout_s':.5,'nav2_angular_deadband_rps':.15},
+           raw_command=Twist(),raw_received=0.,command_pub=S(publish=sent.append))
+    scope={'time':S(monotonic=lambda:10.1),'Twist':Twist}
+    method('safety_tick',scope)(node)
+    assert sent[-1].angular.z==.05
