@@ -16,7 +16,8 @@ ros2 pkg prefix rtabmap_util >/dev/null
 "$PY" -c 'import scipy, shapely, cv2, message_filters'
 mkdir -p "$PKG/rbnx-build/camera_ws"
 cd "$PKG/rbnx-build/camera_ws"
-colcon build --base-paths "$PKG/src/outdoor_camera_layer" --packages-select outdoor_camera_layer
+colcon build --base-paths "$PKG/src/outdoor_camera_layer" "$PKG/src/outdoor_dwb_critics" \
+  --packages-select outdoor_camera_layer outdoor_dwb_critics
 cd "$PKG"
 "$PY" -m compileall -q outdoor_nav
 mkdir -p rbnx-build

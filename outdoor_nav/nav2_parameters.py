@@ -161,7 +161,12 @@ def prepare(config, topics, policy):
             if not isinstance(controller[plugin].get("plugin"), str):
                 raise ValueError(f"Missing controller plugin: {plugin}")
         follow = controller["FollowPath"]
-        if follow["plugin"] != "dwb_core::DWBLocalPlanner":
+        if follow["plugin"] == "outdoor_dwb_critics::DelayAwareDWBController":
+            if follow.get("trajectory_generator_name") != "outdoor_dwb_critics::DelayTrajectoryGenerator":
+                raise ValueError("DelayAwareDWBController requires DelayTrajectoryGenerator")
+            if follow.get("steering_command_history_topic") != "/navigation/controller_command":
+                raise ValueError("DelayAwareDWBController requires smoothed command history")
+        elif follow["plugin"] != "dwb_core::DWBLocalPlanner":
             raise ValueError("Outdoor executor currently supports DWB FollowPath parameters")
         linear = min(number(follow["max_vel_x"], "FollowPath.max_vel_x", .000001, .4),
                      number(follow["max_speed_xy"], "FollowPath.max_speed_xy", .000001, .4))
