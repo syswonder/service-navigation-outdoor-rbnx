@@ -158,6 +158,8 @@ public:
     std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap) override
   {
     DWBLocalPlanner::configure(parent, name, tf, costmap);
+    pose_trace_ = parent.lock()->create_publisher<nav_2d_msgs::msg::Pose2DStamped>(
+      "/experiment/controller_pose", rclcpp::SensorDataQoS());
     generator_ = dynamic_cast<DelayTrajectoryGenerator *>(traj_generator_.get());
     if (!generator_) {
       throw std::invalid_argument(
@@ -167,12 +169,20 @@ public:
 
   void activate() override
   {
+    pose_trace_->on_activate();
     generator_->clear_history();
     DWBLocalPlanner::activate();
   }
 
+  void deactivate() override
+  {
+    pose_trace_->on_deactivate();
+    DWBLocalPlanner::deactivate();
+  }
+
   void cleanup() override
   {
+    pose_trace_.reset();
     generator_ = nullptr;
     plan_.clear();
     DWBLocalPlanner::cleanup();
@@ -182,6 +192,13 @@ protected:
   nav_2d_msgs::msg::Path2D transformGlobalPlan(
     const nav_2d_msgs::msg::Pose2DStamped & pose) override
   {
+    if (pose_trace_ && pose_trace_->get_subscription_count()) {
+      try {
+        pose_trace_->publish(pose);
+      } catch (const std::exception &) {
+        // Recording is optional.
+      }
+    }
     auto plan = DWBLocalPlanner::transformGlobalPlan(pose);
     plan_.clear();
     if (generator_->enabled() && plan.header.frame_id == costmap_ros_->getGlobalFrameID()) {
@@ -222,6 +239,7 @@ protected:
   }
 
 private:
+  rclcpp_lifecycle::LifecyclePublisher<nav_2d_msgs::msg::Pose2DStamped>::SharedPtr pose_trace_;
   DelayTrajectoryGenerator * generator_{nullptr};  // Owned by DWBLocalPlanner.
   std::vector<Point> plan_;
 };
