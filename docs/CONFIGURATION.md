@@ -16,7 +16,7 @@
 | 服务 `config.spec` | 可接受字段、单位、默认值、分组和迁移说明；与运行时校验对应 |
 
 服务示例 YAML 是可复制的完整结构；机器人实际调参应在部署副本中完成。
-不在服务启动代码中重建 costmap、补入控制器或覆盖 YAML 中的调参。
+控制器和代价地图的调参由部署 YAML 提供。历史全局代价图预设的兼容迁移见下文。
 `params_file` 和权重相对活动 manifest 所在目录解析，使用 `RBNX_INVOCATION_CWD`；
 权重路径可以是文件或目录，具体格式由适配器验证。可选 SegFormer 适配器要求含权重和 `config.json` 的本地目录。预处理可从 `preprocessor_config.json` 读取，也可用 `options.preprocessing` 显式配置。详见 README。
 `run_dir` 显式为相对路径时也遵循这一规则。
@@ -40,6 +40,10 @@ YAML 支持以下占位符，绑定到 `topic_remap` 显式值或 Atlas 解析�
 校验后的完整配置保存在运行目录的 `runtime.json.nav2_params`；
 启动时写出同目录 `effective_nav2.yaml`，Nav2 实际读取该文件。
 调参可对照源 YAML 与此文件；正常新配置只做话题绑定和禁用传感器层裁剪。
+
+室外参考路线按约 6 米的前视距离分段规划。全局传感器代价图默认在 `map` 坐标系中
+随车滚动，窗口为 20×20 米。整条路线可以穿越旧地图边界，每次规划使用车周围的网格。
+在 0.1 米分辨率下，全局网格为 4 万格。
 
 ## 三种传感器组合
 
@@ -94,6 +98,8 @@ YAML 支持以下占位符，绑定到 `topic_remap` 显式值或 Atlas 解析�
 | `policy.scan_range_min_m` | `scan_projection.range_min_m` |
 
 旧覆盖只在用户显式提供字段时执行，默认值不再覆盖 YAML。
+旧版示例的纯传感器全局图若仍使用 200×200 米、原点 `(-100, -100)` 的固定预设，
+校验时会提示迁移，并在生效参数中改为 20×20 米滚动窗口。部署 YAML 可直接更新这五个字段。
 雷达投影新旧字段同时出现会拒绝初始化，要求移除旧字段。
 只包含 planner/controller/smoother 的历史不完整 YAML 需要补入 costmap 和控制器声明；
 服务会指出缺少的段，完整示例位于 `config/nav2_params.example.yml`。

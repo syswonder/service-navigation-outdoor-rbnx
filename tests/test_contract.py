@@ -3,6 +3,7 @@ from pathlib import Path
 import threading
 from types import SimpleNamespace
 import pytest
+import yaml
 from outdoor_nav.configuration import validate
 from outdoor_nav.core.tasks import TaskStore
 from outdoor_nav.requests import submit
@@ -28,6 +29,49 @@ def test_safe_configuration_and_no_manufacturer_odom():
         validate(cfg(policy={"max_speed_mps": float("nan")}))
     with pytest.raises(ValueError):
         validate(cfg(policy={"max_speed_mps": 0.5}))
+
+
+@pytest.mark.parametrize("profile", ["nav2_params.example.yml", "nav2_params.ranger.yml"])
+def test_default_profiles_use_a_rolling_global_costmap(profile):
+    config = cfg(params_file=str(ROOT / "config" / profile))
+    source = yaml.safe_load(Path(config["params_file"]).read_text())
+    global_map = source["global_costmap"]["global_costmap"]["ros__parameters"]
+    assert global_map["rolling_window"] is True
+    assert validate(config)["global_grid"] == {
+        "origin": [-10.0, -10.0], "width": 20, "height": 20, "resolution": 0.1, "rolling": True,
+    }
+
+
+@pytest.mark.parametrize("static_map", [False, True])
+def test_legacy_deployment_global_costmap(tmp_path, static_map):
+    config = cfg()
+    source = yaml.safe_load(Path(config["params_file"]).read_text())
+    global_map = source["global_costmap"]["global_costmap"]["ros__parameters"]
+    global_map.update(rolling_window=False, width=200, height=200, origin_x=-100.0, origin_y=-100.0)
+    if static_map:
+        global_map["plugins"].insert(0, "static_layer")
+        global_map["static_layer"] = {"plugin": "nav2_costmap_2d::StaticLayer", "map_topic": "/map"}
+    deployment = tmp_path / "outdoor_nav2.yaml"
+    deployment.write_text(yaml.safe_dump(source))
+    config["params_file"] = str(deployment)
+
+    if static_map:
+        runtime = validate(config)
+        assert runtime["global_grid"]["rolling"] is False
+        assert runtime["global_grid"]["width"] == 200
+        assert runtime["nav2_params"]["global_costmap"]["global_costmap"]["ros__parameters"]["static_layer"] == (
+            global_map["static_layer"]
+        )
+    else:
+        with pytest.warns(FutureWarning, match="200 m fixed global costmap"):
+            runtime = validate(config)
+        effective = runtime["nav2_params"]["global_costmap"]["global_costmap"]["ros__parameters"]
+        assert effective["rolling_window"] is True
+        assert (effective["width"], effective["height"]) == (20, 20)
+        assert (effective["origin_x"], effective["origin_y"]) == (-10.0, -10.0)
+        assert effective["inflation_layer"] == global_map["inflation_layer"]
+        local = runtime["nav2_params"]["local_costmap"]["local_costmap"]["ros__parameters"]
+        assert (local["width"], local["height"]) == (8, 8)
 
 
 def node():

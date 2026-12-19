@@ -215,6 +215,18 @@ def prepare(config, topics, policy):
             layers = costmap["plugins"]
             if not isinstance(layers, list) or len(layers) != len(set(layers)):
                 raise ValueError("Costmap plugins must be a list without duplicates")
+            # Existing Ranger deployment YAML is independent of the service profile.
+            # Migrate only the shipped sensor-only preset so custom static maps keep their geometry.
+            if (name == "global_costmap" and not costmap["rolling_window"]
+                    and costmap["width"] == costmap["height"] == 200
+                    and costmap.get("origin_x") == costmap.get("origin_y") == -100.0
+                    and set(layers) <= {"lidar_layer", "camera_layer", "inflation_layer"}):
+                warnings.warn(
+                    "Legacy 200 m fixed global costmap migrated to a 20 m rolling window; "
+                    "update global_costmap in params_file",
+                    FutureWarning,
+                )
+                costmap.update(rolling_window=True, width=20, height=20, origin_x=-10.0, origin_y=-10.0)
             for sensor in ("lidar", "camera"):
                 layer = sensor + "_layer"
                 if policy[sensor + "_enabled"]:
