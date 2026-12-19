@@ -30,8 +30,8 @@ controller_server:
     FollowPath:
       plugin: outdoor_dwb_critics::DelayAwareDWBController
       trajectory_generator_name: outdoor_dwb_critics::DelayTrajectoryGenerator
-      # Reference value from the original command pipeline. Measure before driving.
-      steering_delay_s: 0.9
+      # Paired with policy.low_latency_inputs. Recheck timing before driving.
+      steering_delay_s: 0.14
       steering_response_time_s: 0.2
       steering_gain: 0.953631217
       steering_command_history_topic: /navigation/controller_command

@@ -27,6 +27,14 @@ properties:
     type: object
     description: See outdoor_nav/configuration.py DEFAULTS; confirmed calibration/feedback and motion gates. No raw sensor configuration.
     properties:
+      ranger_mid360:
+        type: boolean
+        default: false
+        description: Use Ranger ground-relative livox_frame geometry and isolated weak-return filtering.
+      low_latency_inputs:
+        type: boolean
+        default: false
+        description: Use latest-only live inputs, per-stream callbacks and immediate scan forwarding.
       gait_boundary_tolerance_m:
         type: number
         default: 0.25

@@ -33,6 +33,9 @@ policy:
   motion_enabled: false
   max_speed_mps: 0.3
   stopped_linear_mps: 0.03
+  transform_tolerance_s: 0.2
+  ranger_mid360: true
+  low_latency_inputs: true
 global_grid:
   rolling: true
   origin: [-10.0, -10.0]
@@ -41,7 +44,9 @@ global_grid:
   resolution: 0.1
 ~~~
 
-前方直线畅通时，控制器使用 `/navigation/controller_command` 上 20 Hz 的平滑指令预测转向。示例中的 `steering_delay_s` 为原 Ranger 链路的 0.9 秒，实车运行前需按当前链路复测。订阅 `/experiment/controller_pose` 可读取控制器输入位姿，写入文件需另行录制。
+两项开关默认关闭。仅当 `livox_frame` 到 `base_link` 的变换已包含雷达离地高度时启用 `ranger_mid360`。它剔除无效零点，并检查车前 1～2 米范围内第 2、3 线的孤立弱回波。细小、深色障碍物需要现场验证。
+
+`low_latency_inputs` 让转向、速度、定位和扫描只保留最新数据。有效扫描会立即经过楼梯模式检查再转发，仅网页点云预览限为每秒 4 次。状态接口及任务记录中的 `input_age_s` 可查看各路数据的年龄。Ranger 示例按这套链路设置了 0.14 秒预测延迟，实车运行前需复测 `/navigation/controller_command` 上 20 Hz 的平滑指令到实际转向的延迟。订阅 `/experiment/controller_pose` 可录制控制器输入位姿。
 
 ## 路线执行
 

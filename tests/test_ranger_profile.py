@@ -19,6 +19,10 @@ def test_ranger_uses_smoother_history_and_external_feedback():
     path = ROOT / "config/nav2_params.ranger.yml"
     runtime = validate({"params_file": str(path)})
     assert not runtime["policy"]["motion_enabled"]
+    for option in ("ranger_mid360", "low_latency_inputs"):
+        assert runtime["policy"][option] is False
+        with pytest.raises(ValueError, match=option):
+            validate({"params_file": str(path), "policy": {option: "false"}})
     params = yaml.safe_load(path.read_text())
     controller = params["controller_server"]["ros__parameters"]
     smoother = params["velocity_smoother"]["ros__parameters"]
@@ -26,6 +30,7 @@ def test_ranger_uses_smoother_history_and_external_feedback():
     assert smoother["smoothing_frequency"] == 20
     follow = controller["FollowPath"]
     assert follow["plugin"] == RANGER
+    assert follow["steering_delay_s"] == .14
     assert follow["trajectory_generator_name"] == "outdoor_dwb_critics::DelayTrajectoryGenerator"
     assert follow["steering_command_history_topic"] == "/navigation/controller_command"
     assert follow["StraightPreview.class"] == "outdoor_dwb_critics::StraightPreviewCritic"
@@ -41,6 +46,7 @@ def test_launch_preserves_controller_and_deployment_policy(tmp_path, profile):
               "run_dir": str(tmp_path), "policy": {"max_speed_mps": .27}}
     if profile == "ranger":
         config["global_grid"] = GRID
+        config["policy"].update(ranger_mid360=True, low_latency_inputs=True, transform_tolerance_s=.2)
     runtime = tmp_path / "runtime.json"
     runtime.write_text(json.dumps(validate(config)))
     context = launch.LaunchContext()
@@ -52,6 +58,9 @@ def test_launch_preserves_controller_and_deployment_policy(tmp_path, profile):
     expected = RANGER if profile == "ranger" else "dwb_core::DWBLocalPlanner"
     assert controller["FollowPath"]["plugin"] == expected
     assert controller["FollowPath"]["max_vel_x"] == .27
+    if profile == "ranger":
+        assert controller["FollowPath"]["transform_tolerance"] == .2
+        assert controller["FollowPath"]["steering_delay_s"] == .14
     assert params["velocity_smoother"]["ros__parameters"]["max_velocity"][0] == .27
     grid = params["global_costmap"]["global_costmap"]["ros__parameters"]
     assert grid["rolling_window"] == (profile == "ranger")

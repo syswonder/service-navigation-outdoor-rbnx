@@ -28,6 +28,8 @@ DEFAULTS = {
     "cloud_min_height_far_m": 0.5,
     "cloud_height_ramp_m": 8.0,
     "lidar_height_m": 0.42,
+    "ranger_mid360": False,
+    "low_latency_inputs": False,
     "stairs_disable_obstacle_layer": True,
     "scan_range_min_m": 0.5,
     "planner_patience_s": 60.0,

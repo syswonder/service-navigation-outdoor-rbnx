@@ -149,23 +149,29 @@ class OutdoorExecutor(Executor):
         self.scan_recorded_at = -math.inf
         self.safe_command, self.safe_received = Twist(), 0.0
         self.odom_twist = (0.0, 0.0)
+        # Keep each stream ordered while allowing fresh scans and steering
+        # commands to bypass slower costmap callbacks.
+        latest = self.config.get("low_latency_inputs", False)
+        depth = 1 if latest else 10
+        sensor = (QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+                  if latest else qos_profile_sensor_data)
         for kind, name, callback, qos in (
             (OccupancyGrid, "/global_costmap/costmap", self.on_global, LATCHED),
             (OccupancyGrid, "/local_costmap/costmap", self.on_local, LATCHED),
-            (Odometry, "/outdoor/odom", self.on_odom, 10),
-            (Twist, "/navigation/controller_command", self.on_command, 10),
-            (Twist, "/outdoor/safe_command", self.on_safe, 10),
-            (String, "/outdoor/localization", self.on_geo, 10),
-            (String, "/outdoor/command_status", self.on_guard, 10),
+            (Odometry, "/outdoor/odom", self.on_odom, depth),
+            (Twist, "/navigation/controller_command", self.on_command, depth),
+            (Twist, "/outdoor/safe_command", self.on_safe, depth),
+            (String, "/outdoor/localization", self.on_geo, depth),
+            (String, "/outdoor/command_status", self.on_guard, depth),
             (String, "/outdoor/chassis_status", self.on_chassis, 10),
-            (LaserScan, "/outdoor/scan", self.on_scan, qos_profile_sensor_data),
+            (LaserScan, "/outdoor/scan", self.on_scan, sensor),
         ):
-            self.create_subscription(kind, name, callback, qos)
-        # The preview parses and downsamples every cloud. Give it its own
-        # callback group so the 100 Hz IMU subscription is never queued behind it.
+            group = MutuallyExclusiveCallbackGroup() if latest else None
+            self.create_subscription(kind, name, callback, qos, callback_group=group)
+        # Keep the preview independent of the high-rate IMU recorder.
         self.create_subscription(
             PointCloud2, "/outdoor/cloud_for_scan", self.on_cloud_preview,
-            qos_profile_sensor_data, callback_group=self.cloud_group,
+            sensor, callback_group=self.cloud_group,
         )
         if self.recorder is not None and self.record.get("imu_enabled", True):
             self.create_subscription(
@@ -190,12 +196,13 @@ class OutdoorExecutor(Executor):
             (1.0, self.poll_lifecycle),
             (1.0, self.recover_stop),
             (0.1, self.check_stationary),
-            (0.1, self.scan_gate_tick),
             (1.0 / max(1.0, self.record.get("state_hz", 10.0)), self.record_tick),
         ):
             self.create_timer(
                 interval, callback, clock=self.steady, callback_group=self.group
             )
+        if not latest:
+            self.create_timer(0.1, self.scan_gate_tick, clock=self.steady, callback_group=self.group)
         self.controller_parameters = self.create_client(
             SetParametersAtomically,
             "/controller_server/set_parameters_atomically",
@@ -240,6 +247,8 @@ class OutdoorExecutor(Executor):
 
     def on_cloud_preview(self, msg):
         """Cache a downsampled lidar cloud for the read-only 3D page view."""
+        if self.config.get("low_latency_inputs") and time.monotonic() - self.cloud_preview_at < .25:
+            return
         from .core.cloud_view import parse_xyz, voxel_downsample
 
         try:
@@ -622,6 +631,16 @@ class OutdoorExecutor(Executor):
             )
         )
 
+    def input_ages(self, now):
+        stamps = {
+            "scan": self.scan_at, "localization": self.geo_at,
+            "command_guard": self.guard_at, "controller": self.raw_received,
+            "safe": self.safe_received, "velocity": self.velocity_at,
+            "local_map": self.stats.get("local_map"), "global_map": self.stats.get("global_map"),
+        }
+        return {key: round(max(0., now - stamp), 4)
+                if stamp and math.isfinite(stamp) else None for key, stamp in stamps.items()}
+
     def record_tick(self):
         recorder = self.recorder
         if recorder is None or not recorder.active:
@@ -665,7 +684,8 @@ class OutdoorExecutor(Executor):
             except (KeyError, TypeError):
                 task_state = None
         command, safe = self.raw_command, self.safe_command
-        navigation = self.status(False)['navigation_progress']
+        status = self.status(False)
+        navigation = status['navigation_progress']
         event_key = (navigation['action'], navigation['obstacle_state'], navigation['update_count'])
         if event_key != getattr(self, 'navigation_logged', None):
             recorder.event('navigation', **navigation)
@@ -681,6 +701,7 @@ class OutdoorExecutor(Executor):
             else None,
             grade=geo.get("grade"),
             pose_age=geo.get("pose_age_s"),
+            **({"input_age_s": status["input_age_s"]} if "input_age_s" in status else {}),
             heading=(geo.get("heading") or {}).get("body_yaw_enu_rad"),
             raw_imu_yaw_deg=(geo.get('imu_stream') or {}).get('yaw_deg'),
             cmd={"v": command.linear.x, "w": command.angular.z}
@@ -720,6 +741,8 @@ class OutdoorExecutor(Executor):
         self.scan = msg
         self.scan_at = acquisition_monotonic(msg, now_s, time.monotonic())
         self.stats["lidar"] = self.scan_at
+        if self.config.get("low_latency_inputs"):
+            self.scan_gate_tick()
 
     def stairs_active(self):
         task = self.tasks.snapshot(self.owner, include_paths=False) if self.owner else None
@@ -859,6 +882,7 @@ class OutdoorExecutor(Executor):
             "schema_version": 1,
             "ready": all(health.values()),
             "health": health,
+            **({"input_age_s": self.input_ages(now)} if c.get("low_latency_inputs") else {}),
             "localization_grade": g.get("grade"),
             "localization_data_fresh": now-self.geo_at < c.get('localization_timeout_s', 3.0),
             "fusion": g.get("fusion"),

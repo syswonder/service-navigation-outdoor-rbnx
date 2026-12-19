@@ -184,6 +184,8 @@ def nodes(context):
                 "max_m:=" + repr(robot["cloud_max_height_m"]),
                 "-p",
                 "lidar_height_m:=" + repr(robot["lidar_height_m"]),
+                "-p",
+                "ranger_mid360:=" + str(robot.get("ranger_mid360", False)).lower(),
             ],
             output="screen",
         ),

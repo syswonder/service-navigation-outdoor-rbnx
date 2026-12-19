@@ -33,6 +33,9 @@ policy:
   motion_enabled: false
   max_speed_mps: 0.3
   stopped_linear_mps: 0.03
+  transform_tolerance_s: 0.2
+  ranger_mid360: true
+  low_latency_inputs: true
 global_grid:
   rolling: true
   origin: [-10.0, -10.0]
@@ -41,7 +44,9 @@ global_grid:
   resolution: 0.1
 ~~~
 
-The controller uses the 20 Hz smoothed commands on `/navigation/controller_command` for prediction on clear straight paths. Verify `steering_delay_s` against the deployed command pipeline before driving. The 0.9 s example comes from the original Ranger setup. The optional `/experiment/controller_pose` topic exposes the controller input pose to subscribers. Recording requires a separate subscriber.
+Both options default to off. Enable `ranger_mid360` only when the transform from `livox_frame` to `base_link` already includes the sensor height above ground. It rejects invalid zero returns and checks isolated weak returns on lines 2–3 in the front 1–2 m. Verify thin, dark obstacles on the actual installation.
+
+`low_latency_inputs` keeps only the latest steering, velocity, localization and scan samples. It forwards valid scans immediately through the stair gate and caps only the web cloud preview at 4 Hz. Check `input_age_s` in status and task recordings. The Ranger profile uses a 0.14 s prediction delay for this pipeline. Measure the delay from the 20 Hz smoothed commands on `/navigation/controller_command` to the steering response before driving. Subscribe to `/experiment/controller_pose` to record the controller input pose.
 
 ## Route execution
 
