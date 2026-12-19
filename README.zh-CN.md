@@ -22,6 +22,27 @@ bash scripts/build.sh
 | TF 和里程计 | 新鲜的 `map → odom → base_link` 变换和速度反馈。每条动态 TF 只配置一个发布者。 |
 | `velocity_output_topic`、`policy.motion_enabled` | 默认输出到非运动话题 `/robonix/nomotion/outdoor_cmd_vel`，并禁用运动。实车执行时绑定底盘实际输入，并核对配置与反馈。 |
 
+### 可选的 Ranger Mini V3 控制器
+
+在 ROS 2 Humble 环境安装 colcon、支持 C++17 的编译器和 `ros-humble-nav2-dwb-controller`。在部署目录运行 `OUTDOOR_BUILD_RANGER_DWB=1 rbnx build -f robonix_manifest.yaml`，服务启动时会加载已安装的插件。通过 `params_file` 选择 [Ranger 参数文件](config/nav2_params.ranger.yml)。默认配置继续使用标准 DWB。
+
+启动程序从部署配置读取速度限制和地图范围。要复现 Ranger 的限速和滚动地图，请将以下字段合入已有服务配置，调试期间保持运动关闭。
+
+~~~yaml
+policy:
+  motion_enabled: false
+  max_speed_mps: 0.3
+  stopped_linear_mps: 0.03
+global_grid:
+  rolling: true
+  origin: [-10.0, -10.0]
+  width: 20
+  height: 20
+  resolution: 0.1
+~~~
+
+前方直线畅通时，控制器使用 `/navigation/controller_command` 上 20 Hz 的平滑指令预测转向。示例中的 `steering_delay_s` 为原 Ranger 链路的 0.9 秒，实车运行前需按当前链路复测。订阅 `/experiment/controller_pose` 可读取控制器输入位姿，写入文件需另行录制。
+
 ## 路线执行
 
 - 平地示例使用 NavFn 局部规划、DWB 计算速度。示例的 10 Hz 是控制循环频率。跟踪过程中执行器可每秒重新规划，无有效路径或引导点变化时可以提前规划。新旧路径基本一致时可继续使用控制器当前路径。

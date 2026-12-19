@@ -22,6 +22,27 @@ The build generates gRPC/MCP bindings. Set `OUTDOOR_SERVICE_PYTHON` if the servi
 | TF and odometry | A fresh `map → odom → base_link` chain and velocity feedback. Disable competing TF publishers. |
 | `velocity_output_topic`, `policy.motion_enabled` | The default is a non-motion topic, `/robonix/nomotion/outdoor_cmd_vel`, with motion disabled. For live execution, bind the actual chassis input and verify the configuration and feedback. |
 
+### Optional Ranger Mini V3 controller
+
+For ROS 2 Humble, install colcon, a C++17 compiler and `ros-humble-nav2-dwb-controller`. Run `OUTDOOR_BUILD_RANGER_DWB=1 rbnx build -f robonix_manifest.yaml` in the deployment. The service loads the installed plugin workspace at startup. Select [the Ranger parameters](config/nav2_params.ranger.yml) via `params_file`. The standard profile still uses stock DWB.
+
+Merge these values into the existing service config to reproduce the Ranger speed limit and rolling map. The launch file takes both from the deployment. Keep motion disabled during setup.
+
+~~~yaml
+policy:
+  motion_enabled: false
+  max_speed_mps: 0.3
+  stopped_linear_mps: 0.03
+global_grid:
+  rolling: true
+  origin: [-10.0, -10.0]
+  width: 20
+  height: 20
+  resolution: 0.1
+~~~
+
+The controller uses the 20 Hz smoothed commands on `/navigation/controller_command` for prediction on clear straight paths. Verify `steering_delay_s` against the deployed command pipeline before driving. The 0.9 s example comes from the original Ranger setup. The optional `/experiment/controller_pose` topic exposes the controller input pose to subscribers. Recording requires a separate subscriber.
+
 ## Route execution
 
 - The supplied flat-ground example uses NavFn for local planning and DWB at 10 Hz for velocity control. The 10 Hz value is the controller loop frequency. During tracking the executor can request a new plan every second, or earlier when guidance changes or no path is active. It can keep the active controller path if the replanned route is effectively unchanged.
