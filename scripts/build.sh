@@ -13,4 +13,12 @@ done
 "$PY" -c 'import numpy, yaml, PIL, rclpy, robonix_api'
 "$PY" -m compileall -q outdoor_nav
 mkdir -p rbnx-build
+# Only Ranger deployments need colcon and the Humble DWB development headers.
+if [[ "${OUTDOOR_BUILD_RANGER_DWB:-0}" == 1 ]]; then
+  mkdir -p rbnx-build/dwb_ws
+  (
+    cd rbnx-build/dwb_ws
+    colcon build --base-paths "$PKG/src/outdoor_dwb_critics" --packages-select outdoor_dwb_critics
+  )
+fi
 touch rbnx-build/.rbnx-built
