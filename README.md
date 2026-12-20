@@ -24,27 +24,15 @@ The build generates gRPC/MCP bindings. Set `OUTDOOR_SERVICE_PYTHON` if the servi
 
 ### Optional Ranger Mini V3 controller
 
-For ROS 2 Humble, install colcon, a C++17 compiler and `ros-humble-nav2-dwb-controller`. Run `OUTDOOR_BUILD_RANGER_DWB=1 rbnx build -f robonix_manifest.yaml` in the deployment. The service loads the installed plugin workspace at startup. Select [the Ranger parameters](config/nav2_params.ranger.yml) via `params_file`. The standard profile still uses stock DWB.
+Use the [Ranger service entry](config/deployment.ranger.yaml) with the bundled [Nav2 parameters](config/nav2_params.ranger.yml). The standard profile keeps stock DWB.
 
-Merge these values into the existing service config to reproduce the Ranger speed limit and rolling map. The launch file takes both from the deployment. Keep motion disabled during setup.
+1. Place this checkout at `packages/service-navigation-outdoor-rbnx` under the robot deployment directory. Replace the `outdoor_execution` entry in the robot manifest's `service` list with the one supplied. The entry expects Atlas providers `mid360_lidar` and `localization_outdoor`, plus `/outdoor/tf` and `/tf_static`.
+2. Install colcon, a C++17 compiler and `ros-humble-nav2-dwb-controller`. Run `OUTDOOR_BUILD_RANGER_DWB=1 rbnx build -f robonix_manifest.yaml` from the deployment directory.
+3. The entry disables motion and uses a non-motion topic. The recorded setup had no separate chassis status provider. Check the actual chassis, mount, calibration, feedback and command topic before enabling motion. Keep confirmed site settings specific to that robot.
 
-~~~yaml
-policy:
-  motion_enabled: false
-  max_speed_mps: 0.3
-  stopped_linear_mps: 0.03
-  transform_tolerance_s: 0.2
-  ranger_mid360: true
-  low_latency_inputs: true
-global_grid:
-  rolling: true
-  origin: [-100.0, -100.0]
-  width: 200
-  height: 200
-  resolution: 0.1
-~~~
+The December 18 runtime used a 0.01 rad/s minimum for nonzero turns. The guard preserves zero and raises ±0.003 to ±0.01 rad/s. Ranger defaults to this floor unless `policy.min_angular_speed_rps` is set explicitly. Standard DWB defaults to zero. Leave both `FollowPath.min_speed_theta` and `policy.nav2_angular_deadband_rps` at zero. The Ranger profile keeps the worker stop threshold (0.10 m/s) separate from DWB (0.03 m/s), and the cloud transform tolerance (3 s) separate from Nav2 (0.2 s). Check `runtime.json` and `effective_nav2.yaml` in the run directory.
 
-Both options default to off. Enable `ranger_mid360` only when the transform from `livox_frame` to `base_link` already includes the sensor height above ground. It rejects invalid zero returns and checks isolated weak returns on lines 2–3 in the front 1–2 m. Verify thin, dark obstacles on the actual installation.
+The entry enables both input options. Enable `ranger_mid360` only when the transform from `livox_frame` to `base_link` already includes the sensor height above ground. It rejects invalid zero returns and checks isolated weak returns on lines 2–3 in the front 1–2 m. Verify thin, dark obstacles on the actual installation.
 
 `low_latency_inputs` keeps only the latest steering, velocity, localization and scan samples. It forwards valid scans immediately through the stair gate and caps only the web cloud preview at 4 Hz. Check `input_age_s` in status and task recordings. The Ranger profile uses a 0.14 s prediction delay for this pipeline. Measure the delay from the 20 Hz smoothed commands on `/navigation/controller_command` to the steering response before driving. Subscribe to `/experiment/controller_pose` to record the controller input pose.
 

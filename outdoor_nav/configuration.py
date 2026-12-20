@@ -90,7 +90,13 @@ def validate(config, base=None):
     path = path if path.is_absolute() else base / path
     if not path.is_file():
         raise ValueError("params_file does not exist")
+    params = yaml.safe_load(path.read_text())
+    controller = params["controller_server"]["ros__parameters"]
+    ranger = controller.get("FollowPath", {}).get("plugin") == "outdoor_dwb_critics::DelayAwareDWBController"
     policy = {**DEFAULTS, **config.get("policy", {})}
+    if ranger and "min_angular_speed_rps" not in config.get("policy", {}):
+        # Dec 18 Ranger runtime: floor nonzero output, never raise DWB's sampling minimum.
+        policy["min_angular_speed_rps"] = .01
     if set(policy) - DEFAULTS.keys():
         raise ValueError(
             "Unknown policy keys: " + str(sorted(set(policy) - DEFAULTS.keys()))
@@ -204,9 +210,6 @@ def validate(config, base=None):
         or grid["width"] * grid["height"] / grid["resolution"] ** 2 > 16000000
     ):
         raise ValueError("Invalid grid dimensions")
-    params = yaml.safe_load(path.read_text())
-    controller = params["controller_server"]["ros__parameters"]
-    ranger = controller.get("FollowPath", {}).get("plugin") == "outdoor_dwb_critics::DelayAwareDWBController"
     if ranger:
         grid = {"rolling": True, **grid}
     tolerance = controller.get("goal_checker", {}).get("xy_goal_tolerance", .25)

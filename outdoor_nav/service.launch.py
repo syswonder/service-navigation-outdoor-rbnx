@@ -30,13 +30,14 @@ def nodes(context):
     params["planner_server"]["ros__parameters"]["GridBased"]["tolerance"] = robot[
         "planner_tolerance_m"
     ]
-    params["controller_server"]["ros__parameters"]["FollowPath"][
-        "transform_tolerance"
-    ] = robot["transform_tolerance_s"]
-    params["controller_server"]["ros__parameters"]["FollowPath"][
-        "trans_stopped_velocity"
-    ] = robot["stopped_linear_mps"]
     controllers = params["controller_server"]["ros__parameters"]
+    follow = controllers["FollowPath"]
+    # The Ranger worker and Nav2 have distinct stop and TF tolerances.
+    for key, value in (("transform_tolerance", robot["transform_tolerance_s"]),
+                       ("trans_stopped_velocity", robot["stopped_linear_mps"])):
+        if not runtime.get("ranger_segments") or key not in follow:
+            follow[key] = value
+    nav2_tf = follow["transform_tolerance"]
     controllers["StairsFollowPath"] = {
         "plugin": "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController",
         "desired_linear_vel": min(.15, robot["max_speed_mps"]),
@@ -49,7 +50,7 @@ def nodes(context):
         # Stairs gait barely responds to in-place rotation, so never rotate in
         # place here: steer while moving forward instead. Only flat can rotate.
         "use_rotate_to_heading": False, "allow_reversing": False,
-        "max_angular_accel": .6, "transform_tolerance": robot["transform_tolerance_s"],
+        "max_angular_accel": .6, "transform_tolerance": nav2_tf,
         "use_collision_detection": False, "use_cost_regulated_linear_velocity_scaling": False,
         "use_regulated_linear_velocity_scaling": True,
         "min_approach_linear_velocity": .05,
@@ -76,7 +77,7 @@ def nodes(context):
             "update_frequency": 5.0 if rolling else 2.0,
             "publish_frequency": 5.0 if rolling else 2.0,
             "always_send_full_costmap": True,
-            "transform_tolerance": robot["transform_tolerance_s"],
+            "transform_tolerance": nav2_tf,
             "resolution": float(grid["resolution"]),
             "robot_radius": robot["footprint_radius_m"],
             "width": 8 if rolling else math.ceil(grid["width"] * grid["resolution"]),

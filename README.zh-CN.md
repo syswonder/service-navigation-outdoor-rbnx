@@ -24,27 +24,15 @@ bash scripts/build.sh
 
 ### 可选的 Ranger Mini V3 控制器
 
-在 ROS 2 Humble 环境安装 colcon、支持 C++17 的编译器和 `ros-humble-nav2-dwb-controller`。在部署目录运行 `OUTDOOR_BUILD_RANGER_DWB=1 rbnx build -f robonix_manifest.yaml`，服务启动时会加载已安装的插件。通过 `params_file` 选择 [Ranger 参数文件](config/nav2_params.ranger.yml)。默认配置继续使用标准 DWB。
+直接使用 [Ranger 导航服务配置](config/deployment.ranger.yaml) 和包内的 [Nav2 参数](config/nav2_params.ranger.yml)。标准配置仍使用原生 DWB。
 
-启动程序从部署配置读取速度限制和地图范围。要复现 Ranger 的限速和滚动地图，请将以下字段合入已有服务配置，调试期间保持运动关闭。
+1. 将本仓库放在整机部署目录的 `packages/service-navigation-outdoor-rbnx`。用配置文件中的服务项替换整机清单 `service` 列表中原有的 `outdoor_execution`。配置按实车绑定 `mid360_lidar`、`localization_outdoor`、`/outdoor/tf` 和 `/tf_static`。
+2. 安装 colcon、支持 C++17 的编译器和 `ros-humble-nav2-dwb-controller`。在整机目录执行 `OUTDOOR_BUILD_RANGER_DWB=1 rbnx build -f robonix_manifest.yaml`。
+3. 配置默认禁止运动，指令发往非运动话题。归档车辆没有单独的底盘就绪服务。实车启用前核对底盘、安装位置、标定、反馈及速度话题，确认项应以该车实际验收结果为准。
 
-~~~yaml
-policy:
-  motion_enabled: false
-  max_speed_mps: 0.3
-  stopped_linear_mps: 0.03
-  transform_tolerance_s: 0.2
-  ranger_mid360: true
-  low_latency_inputs: true
-global_grid:
-  rolling: true
-  origin: [-100.0, -100.0]
-  width: 200
-  height: 200
-  resolution: 0.1
-~~~
+12 月 18 日运行配置中，非零转向指令的最小角速度是 0.01 rad/s。零指令保持为零，±0.003 会被抬到 ±0.01。若未显式配置 `policy.min_angular_speed_rps`，Ranger 默认使用 0.01，标准配置仍为 0。`FollowPath.min_speed_theta` 与 `policy.nav2_angular_deadband_rps` 均保持 0。执行器与 DWB 的停车阈值分别为 0.10 和 0.03 m/s，点云和 Nav2 的坐标变换容差分别为 3 和 0.2 秒。启动后可在运行目录核对 `runtime.json` 与 `effective_nav2.yaml`。
 
-两项开关默认关闭。仅当 `livox_frame` 到 `base_link` 的变换已包含雷达离地高度时启用 `ranger_mid360`。它剔除无效零点，并检查车前 1～2 米范围内第 2、3 线的孤立弱回波。细小、深色障碍物需要现场验证。
+该配置已启用两项输入优化。仅当 `livox_frame` 到 `base_link` 的变换已包含雷达离地高度时启用 `ranger_mid360`。它剔除无效零点，并检查车前 1～2 米范围内第 2、3 线的孤立弱回波。细小、深色障碍物需要现场验证。
 
 `low_latency_inputs` 让转向、速度、定位和扫描只保留最新数据。有效扫描会立即经过楼梯模式检查再转发，仅网页点云预览限为每秒 4 次。状态接口及任务记录中的 `input_age_s` 可查看各路数据的年龄。Ranger 示例按这套链路设置了 0.14 秒预测延迟，实车运行前需复测 `/navigation/controller_command` 上 20 Hz 的平滑指令到实际转向的延迟。订阅 `/experiment/controller_pose` 可录制控制器输入位姿。
 
