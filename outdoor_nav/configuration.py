@@ -205,7 +205,11 @@ def validate(config, base=None):
     ):
         raise ValueError("Invalid grid dimensions")
     params = yaml.safe_load(path.read_text())
-    tolerance = params["controller_server"]["ros__parameters"].get("goal_checker", {}).get("xy_goal_tolerance", .25)
+    controller = params["controller_server"]["ros__parameters"]
+    ranger = controller.get("FollowPath", {}).get("plugin") == "outdoor_dwb_critics::DelayAwareDWBController"
+    if ranger:
+        grid = {"rolling": True, **grid}
+    tolerance = controller.get("goal_checker", {}).get("xy_goal_tolerance", .25)
     if type(tolerance) not in (int, float) or not math.isfinite(tolerance) or tolerance < 0:
         raise ValueError("Invalid controller goal tolerance")
     policy["controller_goal_tolerance_m"] = float(tolerance)
@@ -219,6 +223,7 @@ def validate(config, base=None):
         "gait_switching_enabled": gait_enabled,
         "gait_output_topic": gait_output,
         "global_grid": grid,
+        "ranger_segments": ranger,
         "record": record,
     }
 

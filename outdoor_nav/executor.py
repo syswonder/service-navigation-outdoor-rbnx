@@ -29,6 +29,7 @@ from unique_identifier_msgs.msg import UUID
 
 from .http import ApiError, serve
 from .core.guidance import RouteGuidance, arrived_at_checkpoint, leg_goal_tolerance
+from .core.ranger_planning import plan_segments
 from .core.rolling_goal import candidates as rolling_candidates, stops_before_guide
 from .core.tasks import TaskStore, TERMINAL, ProgressBudget
 from rclpy.parameter import Parameter
@@ -639,33 +640,22 @@ class Executor(Node):
         return await self.plan_guided_window(guidance, window, position, task_id)
 
     async def plan_guided_window(self, guidance, window, position, task_id):
-        """Plan to one ordered shape guide, or a reachable rolling-map proxy."""
+        """Share the NavFn action and cancellation handling across both route policies."""
         if not window:
             return None
-        index = window[0]
-        reference = guidance.points[index]
-        corner = bisect_left(guidance.points.indices, index)
-        previous = guidance.points.corners[max(0, corner-1)]
-        required = index in guidance.checkpoints or index == len(guidance.points)-1
-        now_s = self.get_clock().now().nanoseconds / 1e9
-        grid = self.global_map
-        choices = rolling_candidates(grid, position, reference, previous,
-            self.config.get('footprint_radius_m', .6), now_s,
-            allow_unknown=getattr(self, 'planner_allow_unknown', True), required=required)
-        self.planner_failure = f"No reachable goal inside the costmap for guide {index}"
-        for point, temporary in choices:
+
+        async def plan_leg(start, point, heading, temporary=False):
             request = ComputePathToPose.Goal()
             request.goal.header.frame_id = 'map'
             request.goal.header.stamp = self.get_clock().now().to_msg()
             request.goal.pose.position.x = point['x']
             request.goal.pose.position.y = point['y']
-            heading = math.atan2(reference['y']-previous['y'], reference['x']-previous['x'])
             request.goal.pose.orientation.z = math.sin(heading/2)
             request.goal.pose.orientation.w = math.cos(heading/2)
             request.use_start = True
             request.start.header = request.goal.header
-            request.start.pose.position.x = position['x']
-            request.start.pose.position.y = position['y']
+            request.start.pose.position.x = start['x']
+            request.start.pose.position.y = start['y']
             request.start.pose.orientation.w = 1.
             planner = await self.result(self.path_client.send_goal_async(request), task_id)
             if not planner.accepted:
@@ -681,10 +671,35 @@ class Executor(Node):
                 leg = [request.start, *leg]
             usable = (result.status == GoalStatus.STATUS_SUCCEEDED and len(leg) >= 2
                       and path.header.frame_id == 'map')
+            if not usable:
+                return None, result.status
+            path.poses = leg
+            path.header = request.goal.header
+            return path, result.status
+
+        if guidance.segmented:
+            return await plan_segments(self, guidance, window, position, plan_leg)
+
+        index = window[0]
+        reference = guidance.points[index]
+        corner = bisect_left(guidance.points.indices, index)
+        previous = guidance.points.corners[max(0, corner-1)]
+        required = index in guidance.checkpoints or index == len(guidance.points)-1
+        now_s = self.get_clock().now().nanoseconds / 1e9
+        grid = self.global_map
+        choices = rolling_candidates(grid, position, reference, previous,
+            self.config.get('footprint_radius_m', .6), now_s,
+            allow_unknown=getattr(self, 'planner_allow_unknown', True), required=required)
+        self.planner_failure = f"No reachable goal inside the costmap for guide {index}"
+        for point, temporary in choices:
+            heading = math.atan2(reference['y']-previous['y'], reference['x']-previous['x'])
+            path, status = await plan_leg(position, point, heading, temporary)
+            usable = path is not None
             allowance = self.config.get('planner_tolerance_m', .2)+.05
             if index in guidance.checkpoints:
                 allowance = max(allowance, guidance.checkpoint_tolerance/2)
             if usable:
+                leg = path.poses
                 end = leg[-1].pose.position
                 usable = (math.hypot(end.x-point['x'], end.y-point['y']) <= allowance
                     and stops_before_guide(leg, previous, reference,
@@ -709,10 +724,8 @@ class Executor(Node):
                     self.planner_failure = "Costmap window changed while planning"
                     return None
             if not usable:
-                self.planner_failure = f"No advancing path to guide {index}; planner status {result.status}"
+                self.planner_failure = f"No advancing path to guide {index}; planner status {status}"
                 continue
-            path.poses = leg
-            path.header = request.goal.header
             if not temporary and index not in guidance.checkpoints and not guidance.final_leg:
                 guidance.adjusted[index] = {'x':end.x, 'y':end.y}
             for a, b in zip(leg, leg[1:]):
@@ -755,7 +768,8 @@ class Executor(Node):
                 checkpoints=gait_boundary_points(state['reference_path'],state.get('intervals',[])),
                 checkpoint_tolerance=self.config.get('gait_boundary_tolerance_m',.25),
                 turn_degrees=self.config.get('corner_turn_degrees',55.),
-                turn_support_m=self.config.get('corner_support_m',.8))
+                turn_support_m=self.config.get('corner_support_m',.8),
+                segmented=self.runtime.get('ranger_segments', False) and not state.get('intervals'))
             self.turn_guidance = guidance
             self.handled_route_revision = 0
             self.tasks.update(task_id, state="planning")

@@ -38,9 +38,9 @@ policy:
   low_latency_inputs: true
 global_grid:
   rolling: true
-  origin: [-10.0, -10.0]
-  width: 20
-  height: 20
+  origin: [-100.0, -100.0]
+  width: 200
+  height: 200
   resolution: 0.1
 ~~~
 
@@ -48,11 +48,15 @@ Both options default to off. Enable `ranger_mid360` only when the transform from
 
 `low_latency_inputs` keeps only the latest steering, velocity, localization and scan samples. It forwards valid scans immediately through the stair gate and caps only the web cloud preview at 4 Hz. Check `input_age_s` in status and task recordings. The Ranger profile uses a 0.14 s prediction delay for this pipeline. Measure the delay from the 20 Hz smoothed commands on `/navigation/controller_command` to the steering response before driving. Subscribe to `/experiment/controller_pose` to record the controller input pose.
 
+On routes without gait intervals, the Ranger delay-aware controller selects the field planning policy. It splits simplified edges at most 4 m apart and joins NavFn legs up to about 6 m ahead. Each leg starts at the previous actual endpoint. Blocked ordinary stations can move within 1 m. The planner keeps detours without running the whole-grid goal search or straightening the result. Distant destinations stay on the route. If the current segment falls outside the live map or the map is 3 s old, execution waits for replanning.
+
+Ranger defaults to a 200 × 200 m rolling grid at 0.1 m resolution. Explicit deployment values take precedence. Remove or replace the previous 20 m example before use.
+
 ## Route execution
 
 - The supplied flat-ground example uses NavFn for local planning and DWB at 10 Hz for velocity control. The 10 Hz value is the controller loop frequency. During tracking the executor can request a new plan every second, or earlier when guidance changes or no path is active. It can keep the active controller path if the replanned route is effectively unchanged.
-- Flat-ground planning visits the retained route-shape guides in order, without per-half-metre plans or 8 m grouping. Gentle bends retain their shape guides; alignment turns and gait boundaries cannot be skipped. Dense stations remain available for stair tracking and route progress.
-- For an out-of-map guide, candidates inside the rolling grid are ranked by distance to it after footprint-clearance and connectivity checks. NavFn must validate the actual detour. A temporary goal never completes a guide. Blocked ordinary guides may use nearby alternatives, not a later route leg. Exhausted candidates stop execution until replanning succeeds; there is no reference-line fallback. Grid size and unknown-space policy remain deployment settings.
+- With the standard profile, flat-ground planning visits the retained route-shape guides in order, without per-half-metre plans or 8 m grouping. Gentle bends retain their shape guides; alignment turns and gait boundaries cannot be skipped. Dense stations remain available for stair tracking and route progress.
+- In that profile, for an out-of-map guide, candidates inside the rolling grid are ranked by distance to it after footprint-clearance and connectivity checks. NavFn must validate the actual detour. A temporary goal never completes a guide. Blocked ordinary guides may use nearby alternatives, not a later route leg. Exhausted candidates stop execution until replanning succeeds; there is no reference-line fallback. Grid size and unknown-space policy remain deployment settings.
 - A route is bound to the loaded map's ID, version and origin when supplied. Scene validates map identity against Mapping before dispatch. A `base_link` reference route supports a calibrated GNSS antenna offset. Legacy antenna-reference routes retain the zero-offset compatibility checks.
 - Optional legged gait transitions require explicitly annotated intervals, a chassis gait command endpoint and measured gait confirmation. The stairs profile tracks the reference through the stair interval and its buffers with local avoidance suspended. The speed guard continues to monitor real scans and localization freshness. The feature requires separate field verification for each chassis.
 - When localization temporarily runs on inertial estimates, an active route may continue while localization remains ready. New routes await RTK. Arrival during an RTK outage waits for RTK confirmation, and recovery can release the old controller goal and trigger replanning.

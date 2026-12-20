@@ -22,15 +22,18 @@ def grid(value=0, origin=(-10., -10.), yaw=0.):
              data=[value]*10000)
 
 
-def run(guidance, position, costmap, fail=(), path_points=None, change=None):
+def run(guidance, position, costmap, fail=(), path_points=None, change=None, scan=None):
     scope, pose = planner_harness()
     calls = []
+    if guidance.segmented:
+        scope['rolling_candidates'] = lambda *a, **kw: pytest.fail("unexpected full-map search")
 
     def send(request):
         target = request.goal.pose.position
         calls.append((target.x, target.y))
         success = len(calls) not in fail
-        poses = path_points or [(position['x'], position['y']), (target.x, target.y)]
+        start = request.start.pose.position
+        poses = path_points or [(start.x, start.y), (target.x, target.y)]
         if change:
             change(n)
         result = S(status=4 if success else 6,
@@ -40,7 +43,7 @@ def run(guidance, position, costmap, fail=(), path_points=None, change=None):
     async def result(value, task):
         return value
 
-    n = S(hardware=True, global_map=costmap, config={'footprint_radius_m':.5, 'planner_tolerance_m':.6},
+    n = S(hardware=True, scan=scan, global_map=costmap, config={'sensor_timeout_s':1., 'footprint_radius_m':.5, 'planner_tolerance_m':.6},
           path_client=S(send_goal_async=send), result=result,
           get_clock=lambda:S(now=lambda:S(nanoseconds=10_100_000_000, to_msg=lambda:None)))
     n.plan_guided_window = partial(scope['plan_guided_window'], n)

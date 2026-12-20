@@ -12,12 +12,13 @@ from outdoor_nav.configuration import validate
 
 ROOT = Path(__file__).resolve().parents[1]
 RANGER = "outdoor_dwb_critics::DelayAwareDWBController"
-GRID = {"rolling": True, "width": 20, "height": 20, "origin": [-10., -10.], "resolution": .1}
+GRID = {"rolling": True, "width": 200, "height": 200, "origin": [-100., -100.], "resolution": .1}
 
 
 def test_ranger_uses_smoother_history_and_external_feedback():
     path = ROOT / "config/nav2_params.ranger.yml"
     runtime = validate({"params_file": str(path)})
+    assert runtime["ranger_segments"] and runtime["global_grid"] == GRID
     assert not runtime["policy"]["motion_enabled"]
     for option in ("ranger_mid360", "low_latency_inputs"):
         assert runtime["policy"][option] is False
@@ -48,7 +49,9 @@ def test_launch_preserves_controller_and_deployment_policy(tmp_path, profile):
         config["global_grid"] = GRID
         config["policy"].update(ranger_mid360=True, low_latency_inputs=True, transform_tolerance_s=.2)
     runtime = tmp_path / "runtime.json"
-    runtime.write_text(json.dumps(validate(config)))
+    validated = validate(config)
+    assert validated["ranger_segments"] == (profile == "ranger")
+    runtime.write_text(json.dumps(validated))
     context = launch.LaunchContext()
     context.launch_configurations["runtime"] = str(runtime)
     runpy.run_path(str(ROOT / "outdoor_nav/service.launch.py"))["nodes"](context)
@@ -64,4 +67,7 @@ def test_launch_preserves_controller_and_deployment_policy(tmp_path, profile):
     assert params["velocity_smoother"]["ros__parameters"]["max_velocity"][0] == .27
     grid = params["global_costmap"]["global_costmap"]["ros__parameters"]
     assert grid["rolling_window"] == (profile == "ranger")
-    assert grid["width"] == grid["height"] == (20 if profile == "ranger" else 200)
+    assert grid["width"] == grid["height"] == 200
+    assert grid["resolution"] == .1
+    assert grid["update_frequency"] == grid["publish_frequency"] == 2.
+    assert grid["always_send_full_costmap"]

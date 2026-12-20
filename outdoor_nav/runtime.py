@@ -1009,7 +1009,7 @@ class OutdoorExecutor(Executor):
     async def guided_path(self, guidance, window, position, task_id):
         if self.controller_id() != "StairsFollowPath":
             path = await super().guided_path(guidance, window, position, task_id)
-            if path is not None and path.header.frame_id == 'map':
+            if not guidance.segmented and path is not None and path.header.frame_id == 'map':
                 straighten(path.poses, self.global_map, self.config['footprint_radius_m'],
                            self.get_clock().now().nanoseconds / 1e9, self.config['sensor_timeout_s'])
         else:
