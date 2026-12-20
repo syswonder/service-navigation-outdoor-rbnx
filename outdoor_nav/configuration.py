@@ -28,6 +28,8 @@ DEFAULTS = {
     "cloud_min_height_far_m": 0.5,
     "cloud_height_ramp_m": 8.0,
     "lidar_height_m": 0.42,
+    "ranger_mid360": False,
+    "low_latency_inputs": False,
     "stairs_disable_obstacle_layer": True,
     "scan_range_min_m": 0.5,
     "planner_patience_s": 60.0,
@@ -88,7 +90,13 @@ def validate(config, base=None):
     path = path if path.is_absolute() else base / path
     if not path.is_file():
         raise ValueError("params_file does not exist")
+    params = yaml.safe_load(path.read_text())
+    controller = params["controller_server"]["ros__parameters"]
+    ranger = controller.get("FollowPath", {}).get("plugin") == "outdoor_dwb_critics::DelayAwareDWBController"
     policy = {**DEFAULTS, **config.get("policy", {})}
+    if ranger and "min_angular_speed_rps" not in config.get("policy", {}):
+        # Dec 18 Ranger runtime: floor nonzero output, never raise DWB's sampling minimum.
+        policy["min_angular_speed_rps"] = .01
     if set(policy) - DEFAULTS.keys():
         raise ValueError(
             "Unknown policy keys: " + str(sorted(set(policy) - DEFAULTS.keys()))
@@ -202,8 +210,9 @@ def validate(config, base=None):
         or grid["width"] * grid["height"] / grid["resolution"] ** 2 > 16000000
     ):
         raise ValueError("Invalid grid dimensions")
-    params = yaml.safe_load(path.read_text())
-    tolerance = params["controller_server"]["ros__parameters"].get("goal_checker", {}).get("xy_goal_tolerance", .25)
+    if ranger:
+        grid = {"rolling": True, **grid}
+    tolerance = controller.get("goal_checker", {}).get("xy_goal_tolerance", .25)
     if type(tolerance) not in (int, float) or not math.isfinite(tolerance) or tolerance < 0:
         raise ValueError("Invalid controller goal tolerance")
     policy["controller_goal_tolerance_m"] = float(tolerance)
@@ -217,6 +226,7 @@ def validate(config, base=None):
         "gait_switching_enabled": gait_enabled,
         "gait_output_topic": gait_output,
         "global_grid": grid,
+        "ranger_segments": ranger,
         "record": record,
     }
 

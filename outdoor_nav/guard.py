@@ -35,7 +35,8 @@ class Watchdog(Node):
             Twist, "/outdoor/diagnostic_cmd_vel" if self.diagnostic else "/cmd_vel", 10
         )
         self.status_pub = self.create_publisher(String, "/outdoor/command_status", 10)
-        self.create_subscription(Twist, "/outdoor/safe_command", self.receive, 10)
+        depth = 1 if self.config.get("low_latency_inputs") else 10
+        self.create_subscription(Twist, "/outdoor/safe_command", self.receive, depth)
         self.create_subscription(String, "/outdoor/localization", self.geo, 10)
         self.create_subscription(
             LaserScan, "/outdoor/scan", self.scan, qos_profile_sensor_data

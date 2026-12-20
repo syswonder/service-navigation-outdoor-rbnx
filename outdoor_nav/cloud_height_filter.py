@@ -11,6 +11,27 @@ from tf2_ros import Buffer, TransformListener
 from .core.height_filter import body_band, filter_xyz
 
 
+def supported_returns(xyz, intensity, line):
+    """Reject isolated weak MID360 echoes, preserving near and clustered hits."""
+    x, y = xyz[:2]
+    r2 = x * x + y * y
+    suspect = ((intensity >= 0) & (intensity <= 1) &
+               ((line == 2) | (line == 3)) & (x > 0) &
+               (r2 > 1.0) & (r2 < 2.0**2))
+    keep = np.ones(len(x), dtype=bool)
+    indices = np.flatnonzero(suspect)
+    # Bound CPU even for dense dark objects. Keep uncertain frames intact.
+    if not len(indices) or len(indices) > 128:
+        return keep
+    near = r2 < 2.13**2
+    nx, ny, weak = x[near], y[near], suspect[near]
+    for i in indices:
+        # A vertical pole can have returns at very different heights.
+        neighbors = (nx - x[i])**2 + (ny - y[i])**2 <= .12**2
+        keep[i] = np.count_nonzero(neighbors) >= 3 or np.any(~weak[neighbors])
+    return keep
+
+
 def rotation(transform):
     q = transform.transform.rotation
     x, y, z, w = q.x, q.y, q.z, q.w
@@ -41,6 +62,7 @@ class CloudHeightFilter(Node):
                 "cloud_max_height_m %.2f is below the far height threshold; "
                 "using %.2f for far points" % (requested, self.ceiling)
             )
+        self.ranger_mid360 = self.declare_parameter("ranger_mid360", False).value
         self.buffer = Buffer(cache_time=Duration(seconds=2.0))
         self.listener = TransformListener(self.buffer, self)
         self.publisher = self.create_publisher(PointCloud2, "/outdoor/cloud_for_scan", 10)
@@ -56,18 +78,31 @@ class CloudHeightFilter(Node):
         if any(kind != PointField.FLOAT32 for kind in datatypes.values()):
             return
         count = msg.width * msg.height
-        if count == 0 or msg.point_step <= 0 or len(msg.data) < count * msg.point_step:
+        step = msg.point_step
+        if (not count or any(offset + 4 > step for offset in offsets.values())
+                or msg.row_step < msg.width * step
+                or len(msg.data) < msg.height * msg.row_step):
             return
-        raw = np.frombuffer(msg.data, dtype=np.uint8).reshape(count, msg.point_step)
+        # Organized clouds can have row padding. Preserve all extra MID360 fields.
+        raw = np.ndarray(
+            (msg.height, msg.width, step), dtype=np.uint8, buffer=msg.data,
+            strides=(msg.row_step, step, 1),
+        ).reshape(count, step)
         xyz = np.stack([
             raw[:, offsets[name]:offsets[name] + 4].copy().view(np.float32).reshape(-1)
             for name in ("x", "y", "z")
         ])
         frame = msg.header.frame_id or "base_link"
+        # On this Ranger the transform already places the sensor above ground.
+        ranger = self.ranger_mid360 and frame == "livox_frame"
+        if ranger:
+            valid_return = np.any(xyz != 0, axis=0)
+        height_offset = 0.0 if ranger else self.lidar_height
+        timeout = Duration(seconds=0.0 if ranger else 0.05)
         if frame != "base_link":
             try:
                 transform = self.buffer.lookup_transform(
-                    "base_link", frame, msg.header.stamp, timeout=Duration(seconds=0.05)
+                    "base_link", frame, msg.header.stamp, timeout=timeout
                 )
             except Exception:
                 return  # No live transform: leave the scan stale rather than trust raw axes.
@@ -82,11 +117,11 @@ class CloudHeightFilter(Node):
         # map transform is unavailable.
         try:
             level = self.buffer.lookup_transform(
-                "map", "base_link", msg.header.stamp, timeout=Duration(seconds=0.05)
+                "map", "base_link", msg.header.stamp, timeout=timeout
             )
         except Exception:
             near, far, ceiling = body_band(
-                self.near, self.far, self.ceiling, self.lidar_height
+                self.near, self.far, self.ceiling, height_offset
             )
             keep = filter_xyz(xyz[0], xyz[1], xyz[2], near, far, self.ramp, ceiling)
         else:
@@ -99,11 +134,21 @@ class CloudHeightFilter(Node):
             keep = filter_xyz(
                 points[0] - origin[0],
                 points[1] - origin[1],
-                points[2] - origin[2] + self.lidar_height,
+                points[2] - origin[2] + height_offset,
                 self.near, self.far, self.ramp, self.ceiling,
             )
+        if ranger:
+            keep &= valid_return
+            fields = {f.name: f for f in msg.fields}
+            intensity, line = fields.get("intensity"), fields.get("line")
+            if (intensity and line and intensity.datatype == PointField.FLOAT32
+                    and intensity.offset + 4 <= msg.point_step
+                    and line.datatype == PointField.UINT8 and line.offset < msg.point_step):
+                idx = np.flatnonzero(keep)
+                values = raw[idx, intensity.offset:intensity.offset + 4].copy().view("<f4").ravel()
+                keep[idx] = supported_returns(xyz[:, idx], values, raw[idx, line.offset])
         out = PointCloud2()
-        out.header = msg.header
+        out.header.stamp = msg.header.stamp
         out.header.frame_id = "base_link"
         out.height = 1
         out.width = int(keep.sum())

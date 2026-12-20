@@ -216,13 +216,13 @@ def insert_checkpoints(reference, checkpoints):
 
 
 class SampledPolyline(Sequence):
-    """Half-metre route stations computed on demand from the retained corners."""
+    """Route stations computed on demand from the retained corners."""
 
-    def __init__(self, corners):
+    def __init__(self, corners, max_step=.5):
         self.corners = corners
         self.indices = [0]
         for a, b in zip(corners, corners[1:]):
-            self.indices.append(self.indices[-1] + max(1, math.ceil(distance(a, b) / 0.5)))
+            self.indices.append(self.indices[-1] + max(1, math.ceil(distance(a, b) / max_step)))
         self.remaining = [0.0] * len(corners)
         for i in range(len(corners) - 2, -1, -1):
             self.remaining[i] = distance(corners[i], corners[i + 1]) + self.remaining[i + 1]
@@ -253,7 +253,7 @@ class RouteGuidance:
     """Ordered shape guides with dense stations retained for stair tracking."""
 
     def __init__(self, reference, start, goal, checkpoints=(), checkpoint_tolerance=.25,
-                 turn_degrees=None, turn_support_m=.8):
+                 turn_degrees=None, turn_support_m=.8, segmented=False):
         points = []
         reference = insert_checkpoints(reference, checkpoints)
         self.checkpoint_tolerance = checkpoint_tolerance
@@ -288,7 +288,8 @@ class RouteGuidance:
         self.route_revision = None
         self.matched_station = None
         corners = [points[i] for i in sorted(keep)]
-        self.points = SampledPolyline(corners)
+        self.segmented = segmented
+        self.points = SampledPolyline(corners, 4.0 if segmented else .5)
         self.bends = set(self.points.indices[1:])
         self.index = min(1, len(self.points) - 1)
         self.skipped = set()
@@ -387,11 +388,12 @@ class RouteGuidance:
         return self.adjusted.get(index, self.points[index])
 
     def window(self, position, sparse=False):
-        """Advance in route order; return one shape guide or a dense stair window.
+        """Advance in route order; return one shape guide or a six-metre window.
 
         Crossing a station's end-plane permits a detour up to 1.5 m away.
         Neither mode searches a spatially adjacent, later road segment.
         """
+        sparse = sparse and not self.segmented
         if sparse:
             self.index = self.points.indices[bisect_left(self.points.indices, self.index)]
         while not self.final_leg:
