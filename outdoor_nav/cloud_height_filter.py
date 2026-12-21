@@ -8,7 +8,7 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import PointCloud2, PointField
 from tf2_ros import Buffer, TransformListener
 
-from .core.height_filter import body_band, filter_xyz
+from .core.height_filter import body_band, exclude_self_body, filter_xyz
 
 
 def supported_returns(xyz, intensity, line):
@@ -115,6 +115,7 @@ class CloudHeightFilter(Node):
         # own pitch/roll (e.g. standing on a step) must not turn the rising
         # ground into an obstacle ahead. Falls back to the body frame when the
         # map transform is unavailable.
+        keep = ~exclude_self_body(xyz[0], xyz[1])
         try:
             level = self.buffer.lookup_transform(
                 "map", "base_link", msg.header.stamp, timeout=timeout
@@ -123,7 +124,7 @@ class CloudHeightFilter(Node):
             near, far, ceiling = body_band(
                 self.near, self.far, self.ceiling, height_offset
             )
-            keep = filter_xyz(xyz[0], xyz[1], xyz[2], near, far, self.ramp, ceiling)
+            keep &= filter_xyz(xyz[0], xyz[1], xyz[2], near, far, self.ramp, ceiling)
         else:
             origin = np.array([
                 level.transform.translation.x,
@@ -131,7 +132,7 @@ class CloudHeightFilter(Node):
                 level.transform.translation.z,
             ])[:, None]
             points = rotation(level) @ xyz + origin
-            keep = filter_xyz(
+            keep &= filter_xyz(
                 points[0] - origin[0],
                 points[1] - origin[1],
                 points[2] - origin[2] + height_offset,
