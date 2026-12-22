@@ -2,12 +2,21 @@ import math
 import numpy as np
 import pytest
 
-from outdoor_nav.core.height_filter import body_band, filter_xyz, graded_minimum
+from outdoor_nav.core.height_filter import body_band, exclude_self_body, filter_xyz, graded_minimum
 from outdoor_nav.core.scan_gate import stairs_obstacle_off
 
 
 def test_ground_relative_band_is_offset_by_measured_lidar_height():
     assert body_band(.2, .5, .7, .42) == pytest.approx((-.22, .08, .28))
+
+
+def test_front_self_structure_excluded_within_column_but_outside_survives():
+    # Inside the 0.55 m ahead / 0.30 m to the side column (any height) is
+    # dropped; farther ahead, wider, or behind the centre survives.
+    x = np.array([.4, .55, .56, .4, .4, 0., -.1])
+    y = np.array([0., 0., 0., .30, .31, 0., 0.])
+    keep = ~exclude_self_body(x, y)
+    assert keep.tolist() == [False, False, True, False, True, True, True]
 
 
 def test_graded_minimum_ramps_from_near_to_far():
@@ -34,7 +43,7 @@ def test_filter_ceiling_and_non_finite_points():
 
 def test_stairs_only_suppress_after_a_request():
     assert not stairs_obstacle_off(None)
-    assert not stairs_obstacle_off({"target_code": 0x3002, "attempts": 3})
-    assert stairs_obstacle_off({"target_code": 0x3003, "attempts": 1})
-    assert stairs_obstacle_off({"target_code": 0x3003, "confirmed": True})
-    assert not stairs_obstacle_off({"target_code": 0x3003, "attempts": 1}, enabled=False)
+    assert not stairs_obstacle_off({"target_gait": 'flat', "attempts": 3})
+    assert stairs_obstacle_off({"target_gait": 'stairs', "attempts": 1})
+    assert stairs_obstacle_off({"target_gait": 'stairs', "confirmed": True})
+    assert not stairs_obstacle_off({"target_gait": 'stairs', "attempts": 1}, enabled=False)

@@ -1,6 +1,8 @@
 """Pure deployment launch: no localizer, drivers, static map or business server."""
 
 import json
+import math
+import os
 from pathlib import Path
 import sys
 import yaml
@@ -23,14 +25,113 @@ def nodes(context):
     runtime_file = LaunchConfiguration("runtime").perform(context)
     runtime = json.loads(Path(runtime_file).read_text())
     robot = runtime["policy"]
-    from outdoor_nav.vision_launch import vision_nodes
     worker_python = runtime.get("worker_python", sys.executable)
-    # Validated deploy-owned YAML: topics are bound and disabled layers pruned.
-    # Never reconstruct costmaps, controllers or overwrite the robot's tuning.
-    params = runtime["nav2_params"]
+    params = yaml.safe_load(Path(runtime["params_file"]).read_text())
+    params["planner_server"]["ros__parameters"]["GridBased"]["tolerance"] = robot[
+        "planner_tolerance_m"
+    ]
+    controllers = params["controller_server"]["ros__parameters"]
+    follow = controllers["FollowPath"]
+    # The Ranger worker and Nav2 have distinct stop and TF tolerances.
+    for key, value in (("transform_tolerance", robot["transform_tolerance_s"]),
+                       ("trans_stopped_velocity", robot["stopped_linear_mps"])):
+        if not runtime.get("ranger_segments") or key not in follow:
+            follow[key] = value
+    nav2_tf = follow["transform_tolerance"]
+    controllers["StairsFollowPath"] = {
+        "plugin": "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController",
+        "desired_linear_vel": min(.15, robot["max_speed_mps"]),
+        # A 0.5 m carrot made the legged plant zig-zag up to 1 m either side of
+        # the stair line: one metre of lateral error is a 65 deg bearing, so the
+        # command saturated at 0.4 rad/s and the delayed response overshot.
+        "lookahead_dist": 1.0, "min_lookahead_dist": .4, "max_lookahead_dist": 1.2,
+        "use_velocity_scaled_lookahead_dist": False,
+        "rotate_to_heading_angular_vel": min(.2, robot["max_angular_speed_rps"]),
+        # Stairs gait barely responds to in-place rotation, so never rotate in
+        # place here: steer while moving forward instead. Only flat can rotate.
+        "use_rotate_to_heading": False, "allow_reversing": False,
+        "max_angular_accel": .6, "transform_tolerance": nav2_tf,
+        "use_collision_detection": False, "use_cost_regulated_linear_velocity_scaling": False,
+        "use_regulated_linear_velocity_scaling": True,
+        "min_approach_linear_velocity": .05,
+    }
+    controllers["controller_plugins"] = ["FollowPath", "StairsFollowPath"]
+    grid = {
+        **runtime["global_grid"],
+        "width": runtime["global_grid"]["width"] / runtime["global_grid"]["resolution"],
+        "height": runtime["global_grid"]["height"]
+        / runtime["global_grid"]["resolution"],
+    }
+    for name, rolling, frame in (
+        ("global_costmap", False, "map"),
+        ("local_costmap", True, "odom"),
+    ):
+        costmap = {
+            "use_sim_time": False,
+            "global_frame": frame,
+            "robot_base_frame": "base_link",
+            "rolling_window": rolling or runtime["global_grid"].get("rolling", False),
+            # Unknown cells ahead of the robot must not be treated as collisions;
+            # the planner keeps its own allow_unknown policy on the global grid.
+            "track_unknown_space": robot["local_track_unknown"] if rolling else True,
+            "update_frequency": 5.0 if rolling else 2.0,
+            "publish_frequency": 5.0 if rolling else 2.0,
+            "always_send_full_costmap": True,
+            "transform_tolerance": nav2_tf,
+            "resolution": float(grid["resolution"]),
+            "robot_radius": robot["footprint_radius_m"],
+            "width": 8 if rolling else math.ceil(grid["width"] * grid["resolution"]),
+            "height": 8 if rolling else math.ceil(grid["height"] * grid["resolution"]),
+            "plugins": ["obstacle_layer", "inflation_layer"],
+            "obstacle_layer": {
+                "plugin": "nav2_costmap_2d::ObstacleLayer",
+                "enabled": robot["obstacle_layer_enabled"],
+                "observation_sources": "scan"
+                if robot["obstacle_layer_enabled"]
+                else "",
+                "scan": {
+                    "topic": "/outdoor/obstacle_scan",
+                    "data_type": "LaserScan",
+                    "marking": True,
+                    "clearing": True,
+                    "inf_is_valid": True,
+                    "obstacle_max_range": 6.0,
+                    "raytrace_max_range": 8.0,
+                },
+            },
+            "inflation_layer": {
+                "plugin": "nav2_costmap_2d::InflationLayer",
+                "inflation_radius": robot["footprint_radius_m"]
+                + robot["inflation_padding_m"],
+                "cost_scaling_factor": robot["inflation_cost_scaling"],
+            },
+        }
+        if not rolling:
+            costmap.update(
+                origin_x=float(grid["origin"][0]), origin_y=float(grid["origin"][1])
+            )
+        params[name] = {name: {"ros__parameters": costmap}}
+    params["controller_server"]["ros__parameters"]["FollowPath"].update(
+        max_vel_x=robot["max_speed_mps"], max_speed_xy=robot["max_speed_mps"]
+    )
+    params["velocity_smoother"]["ros__parameters"]["max_velocity"][0] = robot[
+        "max_speed_mps"
+    ]
+    params["controller_server"]["ros__parameters"]["FollowPath"]["max_vel_theta"] = (
+        robot["max_angular_speed_rps"]
+    )
+    params["velocity_smoother"]["ros__parameters"]["max_velocity"][2] = robot[
+        "max_angular_speed_rps"
+    ]
+    params["velocity_smoother"]["ros__parameters"]["min_velocity"][2] = -robot[
+        "max_angular_speed_rps"
+    ]
     output = Path(runtime["run_dir"])
     output.mkdir(parents=True, exist_ok=True)
     effective = output / "effective_nav2.yaml"
+    params["velocity_smoother"]["ros__parameters"]["velocity_timeout"] = robot[
+        "command_timeout_s"
+    ]
     effective.write_text(yaml.safe_dump(params))
     policy = runtime["topic_remap"]
     remaps = [
@@ -40,15 +141,9 @@ def nodes(context):
         ("/outdoor/localization", policy["localization"]),
         ("/outdoor/chassis_status", policy["chassis"]),
         ("/outdoor/scan", policy["scan"]),
-        ("/outdoor/obstacle_scan", policy["obstacle_scan"]),
-        ("/outdoor/camera_scan", policy["camera_scan"]),
         ("/cmd_vel", runtime["velocity_output_topic"]),
     ]
     rosargs = ["--ros-args"] + [arg for a, b in remaps for arg in ("-r", a + ":=" + b)]
-    projection = runtime["scan_projection"]
-    terrain = runtime.get("terrain", {})
-    filter_cloud = robot["lidar_enabled"]
-    camera_children, camera_optional = vision_nodes(runtime, worker_python, rosargs) if robot["camera_enabled"] else ([], [])
     children = [
         ExecuteProcess(
             cmd=[
@@ -72,30 +167,50 @@ def nodes(context):
             ],
             output="screen",
         ),
-        *([ExecuteProcess(cmd=[worker_python, "-m", "outdoor_nav.cloud_height_filter", runtime_file, *rosargs], output="screen")]
-          if robot["lidar_enabled"] and filter_cloud else []),
-        *([ExecuteProcess(cmd=[worker_python, "-m", "outdoor_nav.terrain_perception", runtime_file, *rosargs], output="screen")]
-          if terrain.get("enabled") and robot["camera_enabled"] and runtime["semantic_segmentation"]["enabled"] and terrain.get("stairs_classes") else []),
-        *([Node(
+        ExecuteProcess(
+            cmd=[
+                worker_python,
+                "-m",
+                "outdoor_nav.cloud_height_filter",
+                "--ros-args",
+                "-r",
+                "cloud_in:=" + policy["cloud"],
+                "-p",
+                "near_m:=" + repr(robot["cloud_min_height_near_m"]),
+                "-p",
+                "far_m:=" + repr(robot["cloud_min_height_far_m"]),
+                "-p",
+                "ramp_m:=" + repr(robot["cloud_height_ramp_m"]),
+                "-p",
+                "max_m:=" + repr(robot["cloud_max_height_m"]),
+                "-p",
+                "lidar_height_m:=" + repr(robot["lidar_height_m"]),
+                "-p",
+                "ranger_mid360:=" + str(robot.get("ranger_mid360", False)).lower(),
+            ],
+            output="screen",
+        ),
+        Node(
             package="pointcloud_to_laserscan",
             executable="pointcloud_to_laserscan_node",
-            remappings=[("cloud_in", policy["filtered_cloud"] if filter_cloud else policy["cloud"]), ("scan", policy["scan"])],
+            remappings=[("cloud_in", "/outdoor/cloud_for_scan"),
+                         ("scan", policy["scan"])],
             parameters=[
                 {
-                    "target_frame": projection["target_frame"],
-                    "transform_tolerance": projection["transform_tolerance_s"],
-                    "min_height": -100.0 if filter_cloud else projection["min_height_m"],
-                    "max_height": 100.0 if filter_cloud else projection["max_height_m"],
-                    "range_min": projection["range_min_m"],
-                    "range_max": projection["range_max_m"],
+                    "target_frame": "base_link",
+                    "transform_tolerance": robot["transform_tolerance_s"],
+                    # Height gating happens in cloud_height_filter; keep the
+                    # projector's own band out of the way.
+                    "min_height": -1.0e6,
+                    "max_height": 1.0e6,
+                    "range_min": robot["scan_range_min_m"]
+                    or robot["footprint_radius_m"],
+                    "range_max": 8.0,
                     "use_inf": True,
                 }
             ],
             output="screen",
-        )] if robot["lidar_enabled"] else []),
-        *([*camera_children,
-            ExecuteProcess(cmd=[worker_python, "-m", "outdoor_nav.vision_filter", runtime_file, *rosargs], output="screen")]
-          if robot["camera_enabled"] else []),
+        ),
         Node(
             package="nav2_planner",
             executable="planner_server",
@@ -140,16 +255,15 @@ def nodes(context):
         GroupAction(
             actions=[
                 *[SetRemap(src=a, dst=b) for a, b in remaps if a != "/cmd_vel"],
-                *[RegisterEventHandler(
+                RegisterEventHandler(
                     OnProcessExit(
-                        target_action=child,
                         on_exit=[
                             EmitEvent(
                                 event=Shutdown(reason="Outdoor service child exited")
                             )
                         ]
                     )
-                ) for child in children if child not in camera_optional],
+                ),
                 *children,
             ]
         )

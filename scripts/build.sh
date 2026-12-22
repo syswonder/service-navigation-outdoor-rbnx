@@ -10,14 +10,15 @@ set +u; source "/opt/ros/${ROS_DISTRO:-humble}/setup.bash"; set -u
 for package in nav2_planner nav2_controller nav2_regulated_pure_pursuit_controller nav2_velocity_smoother nav2_lifecycle_manager pointcloud_to_laserscan; do
   ros2 pkg prefix "$package" >/dev/null || { echo "Missing ROS package: $package" >&2; exit 2; }
 done
-export PYTHONPATH="$(rbnx path robonix-api):${PYTHONPATH:-}"
-"$PY" -c 'import numpy, yaml, PIL, rclpy, robonix_api, sensor_msgs_py, tf2_ros'
-ros2 pkg prefix rtabmap_util >/dev/null
-"$PY" -c 'import scipy, shapely, cv2, message_filters'
-mkdir -p "$PKG/rbnx-build/camera_ws"
-cd "$PKG/rbnx-build/camera_ws"
-colcon build --base-paths "$PKG/src/outdoor_camera_layer" --packages-select outdoor_camera_layer
-cd "$PKG"
+"$PY" -c 'import numpy, yaml, PIL, rclpy, robonix_api'
 "$PY" -m compileall -q outdoor_nav
 mkdir -p rbnx-build
+# Only Ranger deployments need colcon and the Humble DWB development headers.
+if [[ "${OUTDOOR_BUILD_RANGER_DWB:-0}" == 1 ]]; then
+  mkdir -p rbnx-build/dwb_ws
+  (
+    cd rbnx-build/dwb_ws
+    colcon build --base-paths "$PKG/src/outdoor_dwb_critics" --packages-select outdoor_dwb_critics
+  )
+fi
 touch rbnx-build/.rbnx-built

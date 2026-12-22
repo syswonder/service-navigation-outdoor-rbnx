@@ -7,6 +7,7 @@ from robonix_api import ATLAS, Service, Ok, Err, Deferred
 from outdoor_execution_mcp import (
     FollowReference_Request,
     FollowReference_Response,
+    FollowReferenceStatus_Response,
     Status_Request,
     Status_Response,
     Cancel_Request,
@@ -24,25 +25,18 @@ service = Service(
 manager = RuntimeManager()
 channels = {}
 CONTRACTS = {
-    "imu": "robonix/primitive/imu/imu",
     "cloud": "robonix/primitive/lidar/lidar3d",
     "odom": "robonix/service/localization/odom",
     "localization": "robonix/service/localization/status",
-    "camera_rgb": "robonix/primitive/camera/rgb",
-    "camera_depth": "robonix/primitive/camera/depth",
-    "camera_color_info": "robonix/primitive/camera/intrinsics",
 }
 
 
 def resolve(config):
     config = {**config, "topic_remap": dict(config.get("topic_remap", {}))}
-    for role, contract in CONTRACTS.items():
-        if role == "imu" and not config.get("terrain", {}).get("enabled", False):
-            continue
-        if role == "cloud" and not config.get("policy", {}).get("lidar_enabled", True):
-            continue
-        if role.startswith("camera_") and not config.get("policy", {}).get("camera_enabled", False):
-            continue
+    contracts = dict(CONTRACTS)
+    if config.get('provider_ids', {}).get('chassis') or config.get('gait_switching_enabled'):
+        contracts['chassis'] = 'robonix/primitive/chassis/status'
+    for role, contract in contracts.items():
         if role in config["topic_remap"]:
             continue
         found = ATLAS.find_capability(
@@ -51,20 +45,20 @@ def resolve(config):
             provider_id=config.get("provider_ids", {}).get(
                 role,
                 config.get("provider_ids", {}).get("localization", "")
-                if role == "odom" else config.get("provider_ids", {}).get("camera", "")
-                if role.startswith("camera_") else "",
+                if role == "odom"
+                else "",
             ),
         )
-        if not found:
-            return None, "Missing provider for " + role
         if len(found) != 1:
-            return None, "Ambiguous provider for " + role + "; configure provider_ids"
+            return None, "Expected one provider for " + role
         channel = service.connect_capability(
             found[0], contract_id=contract, transport="ros2"
         )
         if not channel.endpoint:
             channel.close()
             return None, "Provider endpoint is empty: " + role
+        if role == 'chassis':
+            config['provider_ids'] = {**config.get('provider_ids', {}), 'chassis':found[0].provider_id}
         previous = channels.get(role)
         if previous:
             previous.close()
@@ -74,8 +68,8 @@ def resolve(config):
         contract = "robonix/primitive/chassis/gait_in"
         found = ATLAS.find_capability(contract_id=contract, transport="ros2",
                                      provider_id=config.get("provider_ids", {}).get("chassis", ""))
-        if not found:
-            return None, "Missing provider for guarded gait input"
+        if len(found) != 1:
+            return None, "Expected one provider for guarded gait input"
         channel = service.connect_capability(found[0], contract_id=contract, transport="ros2")
         if not channel.endpoint:
             channel.close()
@@ -193,6 +187,33 @@ def cancel(req: Cancel_Request) -> Cancel_Response:
         return Cancel_Response(accepted=False, detail=str(e))
 
 
+def execution_status(req: Status_Request) -> FollowReferenceStatus_Response:
+    """Poll an outdoor route run. A missing reply never confirms arrival or stop."""
+    result = status(req)
+    payload = json.loads(result.status_json)
+    state = result.state
+    if req.run_id:
+        if not re.fullmatch("[a-f0-9]{32}", req.run_id):
+            state = "failed"
+        elif state not in ("succeeded", "failed", "canceled"):
+            state = "running"
+    return FollowReferenceStatus_Response(
+        known=result.known, state=state,
+        detail=payload.get("reason") or payload.get("error") or result.state,
+        status_json=result.status_json,
+    )
+
+
+def companion_status(req: Status_Request) -> FollowReferenceStatus_Response:
+    """Read the state of the accepted reference-route run."""
+    return execution_status(req)
+
+
+def companion_cancel(req: Cancel_Request) -> Cancel_Response:
+    """Request cancellation of the accepted reference-route run."""
+    return cancel(req)
+
+
 def stop(req: Stop_Request) -> Stop_Response:
     """Deactivate motion and wait for a fresh measured standstill. Explicit Driver activation is required before new movement."""
     try:
@@ -206,6 +227,7 @@ def stop(req: Stop_Request) -> Stop_Response:
 
 from outdoor_execution_pb2 import (
     FollowReference_Response as FollowPB,
+    FollowReferenceStatus_Response as FollowStatusPB,
     Status_Response as StatusPB,
     Cancel_Response as CancelPB,
     Stop_Response as StopPB,
@@ -226,8 +248,38 @@ for name, handler, response in (
     ("stop", stop, StopPB),
 ):
     contract = "robonix/service/navigation_outdoor/" + name
-    service.mcp(contract)(handler)
+    # Both aliases use the same MCP tool. The detailed Nav2 state is retained in status_json.
+    aliases = ("robonix/service/navigation_outdoor/follow_reference/" + name,) if name in ("status", "cancel") else ()
+    service.mcp(contract, aliases=aliases)(execution_status if name == "status" else handler)
     service.grpc(contract)(grpc_handler(handler, response))
+
+service.grpc("robonix/service/navigation_outdoor/follow_reference/status")(grpc_handler(companion_status, FollowStatusPB))
+service.grpc("robonix/service/navigation_outdoor/follow_reference/cancel")(grpc_handler(companion_cancel, CancelPB))
+
+@service.grpc('robonix/service/navigation_outdoor/snapshot')
+def snapshot(req):
+    from outdoor_execution_pb2 import Snapshot_Response
+    try:
+        routes = {'global':'/api/costmaps/global', 'local':'/api/costmaps/local', 'cloud':'/api/clouds'}
+        if req.layer not in routes:
+            raise ValueError('Unknown snapshot layer')
+        return Snapshot_Response(ok=True, result_json=json.dumps(manager.request(routes[req.layer]), allow_nan=False))
+    except Exception as exc:
+        return Snapshot_Response(ok=False, detail=str(exc))
+
+
+@service.grpc('robonix/service/navigation_outdoor/calibrate_heading')
+def calibrate_heading(req):
+    from outdoor_execution_pb2 import CalibrateHeading_Response
+    try:
+        payload = json.loads(req.request_json)
+        if not isinstance(payload, dict) or payload.get('action') not in ('prepare','start','cancel'):
+            raise ValueError('Invalid calibration action')
+        result = manager.request('/api/heading-calibration', payload)
+        return CalibrateHeading_Response(ok=True, result_json=json.dumps(result, allow_nan=False))
+    except Exception as exc:
+        return CalibrateHeading_Response(ok=False, detail=str(exc))
+
 
 if __name__ == "__main__":
     service.run()

@@ -1,4 +1,3 @@
-import ast
 from pathlib import Path
 import threading
 from types import SimpleNamespace
@@ -11,8 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def cfg(**kw):
-    return {"params_file": str(ROOT / "config/nav2_params.example.yml"),
-            "ground_height_file": str(ROOT / "tests/fixtures/ground.synthetic.json"), **kw}
+    return {"params_file": str(ROOT / "config/nav2_params.example.yml"), **kw}
 
 
 def test_safe_configuration_and_no_manufacturer_odom():
@@ -96,3 +94,40 @@ def test_unready_cannot_replace_running_execution():
     with pytest.raises(ValueError):
         submit(n, {**payload(), "request_id": "b" * 32})
     assert n.tasks.snapshot(a["task_id"])["state"] == "accepted"
+
+
+@pytest.mark.parametrize("reference_point", ["base_link", "gnss_antenna", None])
+def test_configured_antenna_offset_accepts_explicit_position_reference(reference_point):
+    n = node()
+    origin = {"latitude": 30., "longitude": 120.}
+    reference = {"frame_id": "map", "axes": "east_north", "origin_wgs84": origin,
+                 "map_offset_xy_m": [0., 0.], "antenna_xy_m": [-.11, 0.],
+                 "reference_point": reference_point, "map_id": "field", "version": "a"*16}
+    n.status = lambda *_: {"ready": True, "localization_grade": "fixed",
+                           "coordinate_reference": reference}
+    p = {**payload(), "map_id": "field", "version": "a"*16, "origin_wgs84": origin}
+    if reference_point in ("base_link", "gnss_antenna"):
+        assert submit(n, p)["state"] == "accepted"
+        assert reference["antenna_xy_m"] == [-.11, 0.]
+    else:
+        with pytest.raises(ValueError, match="coordinate references differ"):
+            submit(n, p)
+        assert not n.tasks.tasks
+
+def test_record_configuration_defaults_and_bounds():
+    c = validate(cfg())
+    assert c["record"]["enabled"] is True and c["record"]["dir"] == "records"
+    c = validate(cfg(record={"enabled": False, "state_hz": 5, "imu_enabled": False}))
+    assert c["record"]["enabled"] is False and c["record"]["state_hz"] == 5
+    assert c["record"]["imu_enabled"] is False
+    for bad in (
+        {"dir": "/tmp/records"},
+        {"dir": "../records"},
+        {"scan_hz": 0},
+        {"flush_s": 10},
+        {"max_run_mb": 4096, "max_total_mb": 8},
+        {"imu_topic": "wit"},
+        {"unknown_key": True},
+    ):
+        with pytest.raises(ValueError):
+            validate(cfg(record=bad))

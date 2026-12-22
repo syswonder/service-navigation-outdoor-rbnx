@@ -2,12 +2,15 @@
 
 import argparse
 import base64
+import collections
 import json
 import math
 from pathlib import Path
 import signal
 import threading
 import time
+
+import yaml
 
 import rclpy
 from geometry_msgs.msg import PoseStamped, Twist
@@ -17,26 +20,31 @@ from action_msgs.srv import CancelGoal
 from lifecycle_msgs.srv import GetState
 from rcl_interfaces.srv import SetParametersAtomically
 from rclpy.action import ActionClient, ActionServer, GoalResponse
-from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.clock import Clock, ClockType
 from rclpy.executors import MultiThreadedExecutor
-from rclpy.qos import QoSProfile, qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.parameter import Parameter
 from rclpy.signals import SignalHandlerOptions
-from sensor_msgs.msg import LaserScan, PointCloud2
-from std_msgs.msg import String, UInt32
+from sensor_msgs.msg import Imu, LaserScan, PointCloud2
+from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 
+from .localization_policy import correction_pending
 from .configuration import load_runtime
-from .core.scan_health import healthy_scan
+from .recorder import Recorder
+from .core.scan_health import acquisition_time, acquisition_monotonic, healthy_scan
+from .core.straighten import straighten
 from .core.gait import GaitSchedule, STAIRS, chassis_prepared
+from .core.guidance import projection, through_checkpoints
 from .core.scan_gate import stairs_obstacle_off
 from std_srvs.srv import Empty
 from .core.tasks import TaskStore, TERMINAL
 from .executor import Executor, LATCHED
 from .http import serve, ApiError
 from .requests import submit
-from .localization_policy import continuation_allowed, arrival_confirmed, correction_pending
+from .heading_calibration import StraightSurvey, forward_obstacle
+from .localization_policy import continuation_allowed, arrival_confirmed
 
 
 class OutdoorExecutor(Executor):
@@ -47,11 +55,17 @@ class OutdoorExecutor(Executor):
         Node.__init__(self, "outdoor_execution")
         self.runtime = load_runtime(runtime_file)
         self.config = self.runtime["policy"]
+        params = yaml.safe_load(Path(self.runtime['params_file']).read_text())
+        self.planner_allow_unknown = params['planner_server']['ros__parameters']['GridBased'].get('allow_unknown', True)
         self.hardware = True
         self.base_frame = "base_link"
         self.arrival_tolerance = 0.5
         self.diagnostic = False  # Output isolation is an explicit topic remap, not a readiness failure.
         self.group = ReentrantCallbackGroup()
+        # Keep the high-rate IMU stream away from the default callback group,
+        # where point-cloud preview and other callbacks can delay it.
+        self.imu_group = MutuallyExclusiveCallbackGroup()
+        self.cloud_group = MutuallyExclusiveCallbackGroup()
         self.steady = Clock(clock_type=ClockType.STEADY_TIME)
         self.tf = Buffer()
         # Pose readiness needs current transforms; a long queue can keep this
@@ -59,7 +73,6 @@ class OutdoorExecutor(Executor):
         self.tf_node = Node("outdoor_execution_tf")
         self.tf_listener = TransformListener(
             self.tf, self.tf_node, spin_thread=True, qos=QoSProfile(depth=1))
-        self.camera_tf = None
         self.tasks = TaskStore(journal=Path(self.runtime["run_dir"]) / "tasks.json")
         self.stats, self.lifecycle, self.lifecycle_pending = {}, {}, set()
         self.clock_value, self.clock_changed = None, 0.0
@@ -70,6 +83,10 @@ class OutdoorExecutor(Executor):
         self.cloud_preview, self.cloud_preview_at = None, -math.inf
         self.velocity, self.velocity_at = (math.inf, math.inf), 0.0
         self.owner, self.stopping = None, True
+        self.heading_survey = StraightSurvey()
+        self.heading_save_started = False
+        self.align_override = None
+        self.turn_guidance = None
         self.stop_failure = None
         self.stop_recovery = None
         self.stop_recovering = False
@@ -101,10 +118,6 @@ class OutdoorExecutor(Executor):
             for n in ("planner_server", "controller_server")
         }
         self.command_pub = self.create_publisher(Twist, "/outdoor/safe_command", 10)
-        if self.config["camera_enabled"]:
-            self.publish_camera_mount()
-        self.cycle = None
-        self.terrain = None
         self.scan, self.scan_at = None, -math.inf
         self.obstacles_off = False
         self.obstacle_scan_pub = self.create_publisher(
@@ -118,31 +131,55 @@ class OutdoorExecutor(Executor):
             )
         ]
         self.gait_schedule = self.gait_task = None
-        self.gait_pub = (self.create_publisher(UInt32, self.runtime["gait_output_topic"], 10)
+        self.gait_logged = self.gait_requested_at = None
+        self.gait_pub = (self.create_publisher(String, self.runtime["gait_output_topic"], 10)
                          if self.runtime.get("gait_switching_enabled", False) else None)
-        if self.runtime.get("terrain", {}).get("enabled"):
-            from .terrain_execution import TerrainExecution
-            self.terrain = TerrainExecution(self)
-        if self.runtime.get("decision_cycle", {}).get("enabled"):
-            from .cycle_runtime import CycleNavigation
-            self.cycle = CycleNavigation(self)
         self.path_pub = self.create_publisher(
             NavPath, "/navigation/execution_path", LATCHED
         )
+        self.record = self.runtime.get("record") or {}
+        self.recorder = (
+            Recorder(self.record, self.runtime.get("run_dir", "rbnx-build/runtime"))
+            if self.record.get("enabled", True)
+            else None
+        )
+        # The writer thread owns encoding and disk I/O; callbacks only cache.
+        # 50 s of 100 Hz IMU data; the recorder drains this at state_hz.
+        self.imu_samples = collections.deque(maxlen=5000)
+        self.scan_recorded_at = -math.inf
+        self.safe_command, self.safe_received = Twist(), 0.0
+        self.odom_twist = (0.0, 0.0)
+        # Keep each stream ordered while allowing fresh scans and steering
+        # commands to bypass slower costmap callbacks.
+        latest = self.config.get("low_latency_inputs", False)
+        depth = 1 if latest else 10
+        sensor = (QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+                  if latest else qos_profile_sensor_data)
         for kind, name, callback, qos in (
             (OccupancyGrid, "/global_costmap/costmap", self.on_global, LATCHED),
             (OccupancyGrid, "/local_costmap/costmap", self.on_local, LATCHED),
-            (Odometry, "/outdoor/odom", self.on_odom, 10),
-            (Twist, "/navigation/controller_command", self.on_command, 10),
-            (String, "/outdoor/localization", self.on_geo, 10),
-            (String, "/outdoor/command_status", self.on_guard, 10),
+            (Odometry, "/outdoor/odom", self.on_odom, depth),
+            (Twist, "/navigation/controller_command", self.on_command, depth),
+            (Twist, "/outdoor/safe_command", self.on_safe, depth),
+            (String, "/outdoor/localization", self.on_geo, depth),
+            (String, "/outdoor/command_status", self.on_guard, depth),
             (String, "/outdoor/chassis_status", self.on_chassis, 10),
-            (LaserScan, "/outdoor/scan", self.on_scan, qos_profile_sensor_data),
-            (LaserScan, "/outdoor/camera_scan", self.on_camera_scan, qos_profile_sensor_data),
-            (PointCloud2, "/outdoor/cloud_for_scan", self.on_cloud_preview,
-             qos_profile_sensor_data),
+            (LaserScan, "/outdoor/scan", self.on_scan, sensor),
         ):
-            self.create_subscription(kind, name, callback, qos)
+            group = MutuallyExclusiveCallbackGroup() if latest else None
+            self.create_subscription(kind, name, callback, qos, callback_group=group)
+        # Keep the preview independent of the high-rate IMU recorder.
+        self.create_subscription(
+            PointCloud2, "/outdoor/cloud_for_scan", self.on_cloud_preview,
+            sensor, callback_group=self.cloud_group,
+        )
+        if self.recorder is not None and self.record.get("imu_enabled", True):
+            self.create_subscription(
+                Imu, self.record.get("imu_topic", "/wit_10axis/data"),
+                self.on_imu,
+                QoSProfile(depth=1000, reliability=ReliabilityPolicy.BEST_EFFORT),
+                callback_group=self.imu_group,
+            )
         self.server = ActionServer(
             self,
             NavigateToPose,
@@ -159,12 +196,13 @@ class OutdoorExecutor(Executor):
             (1.0, self.poll_lifecycle),
             (1.0, self.recover_stop),
             (0.1, self.check_stationary),
-            (0.1, self.gait_tick),
-            (0.1, self.scan_gate_tick),
+            (1.0 / max(1.0, self.record.get("state_hz", 10.0)), self.record_tick),
         ):
             self.create_timer(
                 interval, callback, clock=self.steady, callback_group=self.group
             )
+        if not latest:
+            self.create_timer(0.1, self.scan_gate_tick, clock=self.steady, callback_group=self.group)
         self.controller_parameters = self.create_client(
             SetParametersAtomically,
             "/controller_server/set_parameters_atomically",
@@ -192,30 +230,6 @@ class OutdoorExecutor(Executor):
         ):
             self.startup_stopped = True
 
-    def publish_camera_mount(self):
-        """Publish the static base_link to camera transform the depth driver cannot know."""
-        from geometry_msgs.msg import TransformStamped
-        from tf2_ros import StaticTransformBroadcaster
-
-        roll, pitch, yaw = (math.radians(value) for value in self.config["camera_mount_rpy_deg"])
-        x, y, z = (float(value) for value in self.config["camera_mount_xyz_m"])
-        cr, sr = math.cos(roll / 2), math.sin(roll / 2)
-        cp, sp = math.cos(pitch / 2), math.sin(pitch / 2)
-        cy, sy = math.cos(yaw / 2), math.sin(yaw / 2)
-        transform = TransformStamped()
-        transform.header.stamp = self.get_clock().now().to_msg()
-        transform.header.frame_id = self.base_frame
-        transform.child_frame_id = self.config["camera_frame"]
-        transform.transform.translation.x = x
-        transform.transform.translation.y = y
-        transform.transform.translation.z = z
-        transform.transform.rotation.w = cr * cp * cy + sr * sp * sy
-        transform.transform.rotation.x = sr * cp * cy - cr * sp * sy
-        transform.transform.rotation.y = cr * sp * cy + sr * cp * sy
-        transform.transform.rotation.z = cr * cp * sy - sr * sp * cy
-        self.camera_tf = StaticTransformBroadcaster(self)
-        self.camera_tf.sendTransform(transform)
-
     async def recover_stop(self):
         # Recover readiness only; the failed task remains failed.
         if (not self.stop_failure or self.stop_recovery is None or self.owner is not None
@@ -233,6 +247,8 @@ class OutdoorExecutor(Executor):
 
     def on_cloud_preview(self, msg):
         """Cache a downsampled lidar cloud for the read-only 3D page view."""
+        if self.config.get("low_latency_inputs") and time.monotonic() - self.cloud_preview_at < .25:
+            return
         from .core.cloud_view import parse_xyz, voxel_downsample
 
         try:
@@ -265,102 +281,248 @@ class OutdoorExecutor(Executor):
 
     def gait_tick(self):
         with self.state_lock:
-            terrain = getattr(self, "terrain", None)
-            if terrain is not None:
-                if getattr(self, "cycle", None) is None:
-                    terrain.tick()
-                # When stair semantics control gait, the terrain FSM is the sole
-                # owner. Flat-only terrain still needs the normal startup handshake.
-                if terrain.inputs.p['can_climb_stairs']:
-                    return
             task = self.tasks.snapshot(self.owner) if self.owner else None
             if (self.gait_pub is None or not task or task["cancel_requested"]
-                    or task["state"] not in ("planning", "navigating", "replanning")):
+                    or task["state"] not in ("planning", "navigating", "replanning")
+                    or not task.get("intervals")):
                 self.gait_schedule = self.gait_task = None
+                self.gait_logged = self.gait_requested_at = None
                 return
             if self.gait_task != task["task_id"]:
                 self.gait_schedule = GaitSchedule(task["reference_path"], task["intervals"],
-                                                  flat_only=terrain is not None or not task["intervals"])
+                    self.config.get("gait_boundary_tolerance_m", .25),
+                    max_speed=self.config.get("max_speed_mps", .4),
+                    position_slack=self.config.get("fixed_arrival_m", 1.),
+                    confirm_s=self.config.get("stop_hold_s", 1.))
                 self.gait_task = task["task_id"]
             position = self.pose()
             if position is None or not 0 <= position["age_s"] < self.config.get("pose_timeout_s", 3.0):
                 return
             now, body = time.monotonic(), self.chassis
             motion_age = body.get("motion_feedback_age_s")
-            mode_age = body.get("usage_mode_age_s")
             motion_age = motion_age if type(motion_age) in (float, int) else math.inf
-            mode_age = mode_age if type(mode_age) in (float, int) else math.inf
             received_age = now - self.chassis_at
             health = self.status(False)["health"]
+            if not health.get('localization') or not health.get('tf', True):
+                return
             eligible = (all(v for k, v in health.items() if k != "chassis")
                         and chassis_prepared(body, received_age))
-            # The stairs gait does not honour pure rotation, so rotations on a
-            # stairs section temporarily switch the gait to flat (see
-            # GaitSchedule.tick); detect them from the fresh controller output.
+            # Ordinary controller rotation does not change gait. Planned corners
+            # before stairs explicitly retain flat gait until alignment completes.
             raw = self.raw_command
             rotating = (0 <= now - self.raw_received < self.config.get("command_timeout_s", 0.5)
                         and abs(raw.linear.x) < 0.02 and abs(raw.angular.z) > 0.02)
+            guidance = getattr(self, 'turn_guidance', None)
+            route = self.gait_schedule.route
+            route.update(position, now)
+            turn = guidance.pending_turn() if guidance is not None else None
+            if guidance is not None and guidance.route_revision != route.revision:
+                turn = next((i for i in guidance.turns if
+                    guidance.source_stations[guidance.points.indices.index(i)] >=
+                    route.station-guidance.checkpoint_tolerance), None)
             command, status = self.gait_schedule.tick(
-                position, now, body.get("gait"), max(motion_age, received_age), eligible,
+                position, now, body.get("gait"), motion_age + received_age, eligible,
+                motion_ready=body.get("ready") is True and eligible,
                 stopped=(self.stationary_since is not None
                          and now-self.stationary_since >= self.config["stop_hold_s"]
                          and now-self.velocity_at < self.config.get("localization_timeout_s", 3.0)),
                 timeout_s=self.config["gait_switch_timeout_s"],
                 prepare_timeout_s=self.config.get("gait_prepare_timeout_s", 15.),
-                rotating=rotating)
+                rotating=rotating,
+                flat_turn_station=(guidance.source_stations[guidance.points.indices.index(turn)]
+                                   if turn is not None else None),
+                hold_flat=turn is not None and guidance.index == turn)
+            supported = body.get('supported_gaits')
+            if status['target_gait'] and (not isinstance(supported, list) or status['target_gait'] not in supported):
+                command = None
+                status.update(failed=True, confirmed=False, motion_allowed=False, reason='unsupported_gait')
             if command is not None:
-                self.gait_pub.publish(UInt32(data=command))
+                self.gait_pub.publish(String(data=command))
             self.tasks.update(task["task_id"], gait_status=status)
+            self.log_gait(status, now, position)
             if not status["motion_allowed"]:
                 self.command_pub.publish(Twist())
 
+    def log_gait(self, status, now, position):
+        """Timeline of gait requests, waits and timeouts; silent without a record."""
+        recorder = getattr(self, "recorder", None)
+        if recorder is None or not recorder.active:
+            return
+        target, reason = status.get("target_gait"), status.get("reason")
+        confirmed, failed = bool(status.get("confirmed")), bool(status.get("failed"))
+        previous = getattr(self, "gait_logged", None)
+        previous_target, previous_reason, previous_failed = previous or (None, None, False)
+        since = getattr(self, "gait_requested_at", None)
+        waited = round(now - since, 2) if since is not None else None
+        fields = {
+            "target": target,
+            "actual": status.get("actual_gait"),
+            "station_m": status.get("route_progress_m"),
+            "attempts": status.get("attempts"),
+            "pose": {k: position.get(k) for k in ("x", "y", "yaw")},
+        }
+        if target != previous_target:
+            self.gait_requested_at = now
+            recorder.event("gait_request", **fields)
+        elif failed and not previous_failed:
+            recorder.event("gait_timeout", reason=reason, waited_s=waited, **fields)
+        elif confirmed and previous_reason is not None:
+            recorder.event("gait_ready", waited_s=waited, **fields)
+        elif reason is not None and reason != previous_reason:
+            recorder.event("gait_wait", reason=reason, waited_s=waited, **fields)
+        self.gait_logged = (target, reason, failed)
+        if confirmed or target is None:
+            self.gait_requested_at = None
+
     def safety_tick(self):
+        with self.state_lock:
+            if self.heading_survey.active:
+                self.calibration_tick()
+                return
         if correction_pending(self.geo, getattr(self, "handled_recovery", 0),
                               getattr(self, "handled_epoch", None)):
             self.command_pub.publish(Twist())
             return
-        if getattr(self, "cycle", None) is not None and not self.cycle.allowed():
-            self.command_pub.publish(Twist())
-            return
-        if getattr(self, "terrain", None) is None:
-            return super().safety_tick()
         with self.state_lock:
-            task = self.tasks.snapshot(self.owner, include_paths=False) if self.owner else None
-            ready = bool(task and not task["cancel_requested"]
-                         and task["state"] in ("planning", "navigating", "replanning")
-                         and self.status(False)["ready"])
-            aligning = self.terrain.result["phase"] == "align"
-            gait_ok = (self.terrain.inputs.p['can_climb_stairs']
-                       or self.gait_confirmed(task))
-            safe = ready and gait_ok and (aligning or (not self.stopping and
-                time.monotonic()-self.raw_received < self.config["command_timeout_s"]))
-            self.command_pub.publish(self.terrain.command(safe, self.raw_command))
+            self.gait_tick()
+            return super().safety_tick()
+
+    def calibration_request(self, payload):
+        with self.state_lock:
+            survey = self.heading_survey
+            action = payload.get('action')
+            if action == 'cancel':
+                if survey.phase == 'saving':
+                    return dict(ok=True, detail='机器人已停止，正在保存校准结果')
+                survey.token = None
+                if survey.active:
+                    survey.fail('用户停止校准，原配置保留', canceled=True)
+                    self.command_pub.publish(Twist())
+                return dict(ok=True, calibration=survey.snapshot())
+            if action not in ('prepare', 'start'):
+                raise ValueError('Unknown calibration action')
+            if survey.active or self.owner is not None or any(
+                    t.state not in TERMINAL for t in self.tasks.tasks.values()):
+                raise ValueError('请先结束导航或正在进行的校准')
+            self.calibration_health()
+            if (not self.stationary_since or time.monotonic()-self.stationary_since < self.config['stop_hold_s']):
+                raise ValueError('请先让机器人停止并保持静止')
+            if forward_obstacle(self.scan, self.config['footprint_radius_m']):
+                raise ValueError('前方 2 米内有障碍，请选择开阔平地')
+            if action == 'prepare':
+                return survey.prepare(time.monotonic(), payload.get('distance_m', 10.))
+            survey.start(payload.get('token'), self.geo, time.monotonic())
+            survey.phase = 'preparing'
+            self.heading_gait_requested = -math.inf
+            self.heading_save_started = False
+            self.heading_progress = (survey.distance, time.monotonic())
+            self.stopping = True
+            return dict(ok=True, calibration=survey.snapshot())
+
+    def calibration_health(self):
+        status = self.status(False)
+        if not status['ready']:
+            raise ValueError('校准未就绪：'+', '.join(status['not_ready_reasons']))
+        if self.geo.get('estimator_mode') != 'rtk':
+            raise ValueError('航向校准需要直接 RTK 位置模式')
+        if not self.geo.get('heading_calibration', {}).get('enabled'):
+            raise ValueError('定位服务尚未启用航向校准保存')
+        if self.geo.get('grade') != 'fixed':
+            raise ValueError('航向校准需要 RTK 固定解')
+        hacc = (self.geo.get('rtk') or {}).get('horizontal_accuracy_m')
+        if type(hacc) not in (int,float) or not math.isfinite(hacc) or hacc <= 0:
+            raise ValueError('RTK 定位精度数据不可用')
+        if self.chassis.get('gait') != 'flat':
+            raise ValueError('请先选择平地步态')
+        if not chassis_prepared(self.chassis, time.monotonic()-self.chassis_at):
+            raise ValueError('底盘状态未就绪：请确认导航模式、站立状态和反馈连接')
+        if self.chassis.get('ready') is not True:
+            if self.heading_survey.phase in ('running', 'stopping'):
+                raise ValueError('导航平地步态已退出，校准停止')
+            if self.gait_pub is None:
+                raise ValueError('此部署未启用自动步态切换')
+        if self.geo.get('imu_stream', {}).get('state') != 'normal':
+            raise ValueError('IMU 数据不完整，请先恢复连接')
+
+    def calibration_tick(self):
+        survey, output = self.heading_survey, Twist()
+        try:
+            if survey.phase != 'saving':
+                self.calibration_health()
+                if survey.phase == 'preparing':
+                    now = time.monotonic()
+                    if self.chassis.get('gait') == 'flat' and self.chassis.get('ready') is True:
+                        survey.points, survey.last_fix = [], None
+                        survey.observe(self.geo)
+                        survey.phase = 'running'
+                        self.heading_progress = (0., now)
+                    elif now-survey.started >= self.config['gait_switch_timeout_s']:
+                        raise ValueError('切换导航平地步态超时，未开始行走；请检查底盘状态')
+                    else:
+                        if (self.velocity[0] > self.config['stopped_linear_mps']
+                                or self.velocity[1] > self.config['stopped_angular_rps']):
+                            raise ValueError('切换步态期间机器人未保持静止，校准已停止')
+                        if forward_obstacle(self.scan, self.config['footprint_radius_m']):
+                            raise ValueError('前方 2 米内有障碍，未开始校准')
+                        if now-self.heading_gait_requested >= 1.:
+                            self.gait_pub.publish(String(data='flat'))
+                            self.heading_gait_requested = now
+                        self.command_pub.publish(output)
+                        return
+                stamp = (self.scan.header.stamp.sec, self.scan.header.stamp.nanosec)
+                stopped = (self.velocity[0] <= self.config['stopped_linear_mps']
+                           and self.velocity[1] <= self.config['stopped_angular_rps'])
+                output.linear.x = min(self.config['max_speed_mps'], survey.tick(
+                    self.geo, time.monotonic(), stopped, self.config['stop_hold_s'],
+                    forward_obstacle(self.scan, self.config['footprint_radius_m']), stamp))
+                distance, at = self.heading_progress
+                if survey.distance-distance >= .5:
+                    self.heading_progress = (survey.distance, time.monotonic())
+                elif time.monotonic()-at > self.config['controller_patience_s']:
+                    survey.fail('校准行走未取得进展，原配置保留')
+                    output = Twist()
+        except (ValueError, KeyError, TypeError) as error:
+            survey.fail(str(error))
+            output = Twist()
+        # Keep the existing independent command watchdog in the output chain.
+        self.command_pub.publish(output)
+        if survey.phase == 'saving' and not self.heading_save_started:
+            self.heading_save_started = True
+            threading.Thread(target=self.save_heading_survey, daemon=True).start()
+
+    def save_heading_survey(self):
+        from urllib.request import Request, urlopen
+        survey = self.heading_survey
+        try:
+            request = Request('http://127.0.0.1:19980/heading-calibration',
+                              data=json.dumps(survey.result).encode(),
+                              headers={'Content-Type':'application/json'}, method='POST')
+            with urlopen(request, timeout=5) as response:
+                saved = json.load(response)
+            if not saved.get('ok'):
+                raise ValueError(saved.get('error', '航向保存失败'))
+            with self.state_lock:
+                survey.result.update(saved=True, config_path=saved['path'])
+                survey.phase = 'succeeded'
+        except Exception as error:
+            with self.state_lock:
+                survey.fail('机器人已停止；校准保存失败：'+str(error))
 
     def controller_id(self):
-        if getattr(self, "terrain", None) is not None:
-            r = self.terrain.result
-            return "StairsFollowPath" if r["state"] == "stairs_up" and r["phase"] == "climb" else "FollowPath"
         return "StairsFollowPath" if self.gait_schedule and self.gait_schedule.target == STAIRS else "FollowPath"
 
-    def gait_confirmed(self, task):
-        if not self.runtime.get("gait_switching_enabled", False):
-            return True
-        if getattr(self, "terrain", None) is not None and self.terrain.inputs.p['can_climb_stairs']:
-            return self.terrain.result['motion_allowed']
-        if not task:
-            return False
-        state = task.get("gait_status") or {}
-        return (state.get("motion_allowed") is True
-                and chassis_prepared(self.chassis, time.monotonic()-self.chassis_at)
-                and self.chassis.get("gait") == state.get("target_code"))
-
     def motion_allowed(self, task):
-        if not self.gait_confirmed(task):
-            return False
-        if getattr(self, "terrain", None) is not None:
-            return self.terrain.result["motion_allowed"]
-        return (not self.runtime.get("gait_switching_enabled", False)
-                or getattr(self, "active_controller", None) == self.controller_id())
+        if not task or not task.get("intervals"):
+            return True
+        state = task.get("gait_status") or {}
+        now = time.monotonic()
+        return (state.get("motion_allowed") is True
+                and self.chassis.get('ready') is True
+                and chassis_prepared(self.chassis, now-self.chassis_at)
+                and self.chassis.get("gait") == state.get("target_gait")
+                and getattr(self, "active_controller", None) == self.controller_id()
+                and (self.gait_schedule is None or
+                     self.gait_schedule.route.revision == getattr(self, "handled_route_revision", 0)))
 
     async def synchronize_localization(self, task_id):
         recovery = (self.geo.get("fusion") or {}).get("recovery_id", 0)
@@ -385,16 +547,21 @@ class OutdoorExecutor(Executor):
         was_stopping = self.stopping
         while True:
             position = await super().wait_for_ready_pose(task_id)
-            # Data can recover while the coroutine is waiting. Never return a
-            # new-epoch pose to an old controller path without releasing it.
             if await self.synchronize_localization(task_id):
                 was_stopping = True
                 continue
-            if getattr(self, "terrain", None) is not None:
-                if self.terrain.result["failed"]:
-                    raise RuntimeError("Terrain supervisor stopped: " + self.terrain.result["reason"])
-                return position
             self.gait_tick()
+            route = self.gait_schedule.route if self.gait_schedule else None
+            revision = route.revision if route else 0
+            if revision != getattr(self, 'handled_route_revision', 0):
+                self.stopping = True
+                self.command_pub.publish(Twist())
+                if not await self.release_controller(self.active_follow_requests, self.active_follow_results):
+                    raise RuntimeError("Cannot release controller after route relocation")
+                if not await self.confirm_stop():
+                    raise RuntimeError("Cannot confirm stop after route relocation")
+                self.active_controller = None
+                self.handled_route_revision = revision
             task = self.tasks.snapshot(task_id, include_paths=False)
             gait = task.get("gait_status") or {}
             if gait.get("failed"):
@@ -406,25 +573,154 @@ class OutdoorExecutor(Executor):
             self.command_pub.publish(Twist())
             await self.pause(.05)
 
+    def path_obstruction(self, points, position):
+        if self.controller_id() == "StairsFollowPath":
+            return None
+        return super().path_obstruction(points, position)
+
     def path_obstructed(self, points, position):
-        if self.terrain is None and self.controller_id() == "StairsFollowPath":
-            return False
-        return super().path_obstructed(points, position)
+        return self.path_obstruction(points, position) is not None
 
     def on_geo(self, msg):
         self._state(msg, "geo")
-        if self.cycle is not None:
-            self.cycle.sample(self.geo)
         if self.owner and correction_pending(self.geo, getattr(self, "handled_recovery", 0),
                                              getattr(self, "handled_epoch", None)):
             self.stopping = True
             self.command_pub.publish(Twist())
 
     def on_guard(self, msg):
+        before = tuple((self.guard or {}).get("blocked_reasons") or ())
         self._state(msg, "guard")
+        after = tuple((self.guard or {}).get("blocked_reasons") or ())
+        if after != before and self.recorder is not None:
+            self.recorder.event("blockers", reasons=list(after))
 
     def on_chassis(self, msg):
+        before = (self.chassis or {}).get("gait")
         self._state(msg, "chassis")
+        after = (self.chassis or {}).get("gait")
+        if after != before and self.recorder is not None:
+            self.recorder.event("gait", gait=after)
+
+    def on_safe(self, msg):
+        self.safe_command, self.safe_received = msg, time.monotonic()
+
+    def on_imu(self, msg):
+        """Cache one sample; the writer thread formats and encodes it."""
+        if self.recorder is None or not self.recorder.active:
+            return
+        q = msg.orientation
+        roll = math.atan2(
+            2 * (q.w * q.x + q.y * q.z), 1 - 2 * (q.x * q.x + q.y * q.y)
+        )
+        pitch = math.asin(max(-1.0, min(1.0, 2 * (q.w * q.y - q.z * q.x))))
+        yaw = math.atan2(
+            2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)
+        )
+        a, g = msg.linear_acceleration, msg.angular_velocity
+        stamp = msg.header.stamp
+        stamp_s = stamp.sec + stamp.nanosec * 1e-9
+        self.imu_samples.append(
+            (
+                time.time(),
+                time.monotonic(),
+                stamp_s,
+                a.x, a.y, a.z,
+                g.x, g.y, g.z,
+                roll, pitch, yaw,
+            )
+        )
+
+    def input_ages(self, now):
+        stamps = {
+            "scan": self.scan_at, "localization": self.geo_at,
+            "command_guard": self.guard_at, "controller": self.raw_received,
+            "safe": self.safe_received, "velocity": self.velocity_at,
+            "local_map": self.stats.get("local_map"), "global_map": self.stats.get("global_map"),
+        }
+        return {key: round(max(0., now - stamp), 4)
+                if stamp and math.isfinite(stamp) else None for key, stamp in stamps.items()}
+
+    def record_tick(self):
+        recorder = self.recorder
+        if recorder is None or not recorder.active:
+            return
+        now = time.monotonic()
+        samples = []
+        while self.imu_samples:
+            t, mono, stamp_s, ax, ay, az, gx, gy, gz, roll, pitch, yaw = (
+                self.imu_samples.popleft()
+            )
+            samples.append(
+                {
+                    "t": t, "mono": mono, "stamp_s": stamp_s,
+                    "a": [ax, ay, az], "g": [gx, gy, gz],
+                    "rpy": [roll, pitch, yaw],
+                }
+            )
+        if samples:
+            recorder.imu(samples)
+        if now - self.scan_recorded_at >= 1.0 / self.record.get("scan_hz", 2.0):
+            if self.scan is not None and now - self.scan_at < self.config[
+                "sensor_timeout_s"
+            ]:
+                self.scan_recorded_at = now
+                recorder.scan(
+                    [
+                        round(value, 2) if math.isfinite(value) else None
+                        for value in self.scan.ranges
+                    ]
+                )
+        geo = self.geo or {}
+        sample = geo.get("navigation_sample") or {}
+        pose, odom = geo.get("pose") or {}, sample.get("odom_pose") or {}
+        chassis, guard = self.chassis or {}, self.guard or {}
+        task_state = None
+        if self.owner:
+            try:
+                task_state = self.tasks.snapshot(
+                    self.owner, include_paths=False
+                )["state"]
+            except (KeyError, TypeError):
+                task_state = None
+        command, safe = self.raw_command, self.safe_command
+        status = self.status(False)
+        navigation = status['navigation_progress']
+        event_key = (navigation['action'], navigation['obstacle_state'], navigation['update_count'])
+        if event_key != getattr(self, 'navigation_logged', None):
+            recorder.event('navigation', **navigation)
+            self.navigation_logged = event_key
+        recorder.state(
+            task=task_state,
+            navigation=navigation,
+            pose={"x": pose.get("x"), "y": pose.get("y"), "yaw": pose.get("yaw")}
+            if pose
+            else None,
+            odom={"x": odom.get("x"), "y": odom.get("y"), "yaw": odom.get("yaw")}
+            if odom
+            else None,
+            grade=geo.get("grade"),
+            pose_age=geo.get("pose_age_s"),
+            **({"input_age_s": status["input_age_s"]} if "input_age_s" in status else {}),
+            heading=(geo.get("heading") or {}).get("body_yaw_enu_rad"),
+            raw_imu_yaw_deg=(geo.get('imu_stream') or {}).get('yaw_deg'),
+            cmd={"v": command.linear.x, "w": command.angular.z}
+            if self.raw_received
+            else None,
+            safe={"v": safe.linear.x, "w": safe.angular.z}
+            if self.safe_received
+            else None,
+            out=guard.get("output"),
+            actual={"v": self.odom_twist[0], "w": self.odom_twist[1]}
+            if self.odom_twist
+            else None,
+            chassis={
+                "gait": chassis.get("gait"),
+                "posture": chassis.get("posture"),
+                "ready": chassis.get("ready"),
+            },
+            blockers=guard.get("blocked_reasons") or [],
+        )
 
     def _state(self, msg, name):
         try:
@@ -437,21 +733,17 @@ class OutdoorExecutor(Executor):
             setattr(self, name, {})
 
     def on_scan(self, msg):
-        self.scan, self.scan_at = msg, time.monotonic()
-        if healthy_scan(
-            msg,
-            self.get_clock().now().nanoseconds / 1e9,
-            self.config["sensor_timeout_s"],
-        ):
-            self.mark("lidar")
-
-    def on_camera_scan(self, msg):
-        if not msg.header.frame_id:
-            self.stats["camera"] = -math.inf
+        now_s = self.get_clock().now().nanoseconds / 1e9
+        if not healthy_scan(msg, now_s, self.config["sensor_timeout_s"]):
             return
-        if healthy_scan(msg, self.get_clock().now().nanoseconds / 1e9,
-                        self.config["sensor_timeout_s"], allow_filtered_empty=True):
-            self.mark("camera")
+        if self.scan is not None and acquisition_time(msg) <= acquisition_time(self.scan):
+            return
+        self.scan = msg
+        self.scan_at = acquisition_monotonic(msg, now_s, time.monotonic())
+        self.stats["lidar"] = self.scan_at
+        if self.config.get("low_latency_inputs"):
+            self.scan_gate_tick()
+
     def stairs_active(self):
         task = self.tasks.snapshot(self.owner, include_paths=False) if self.owner else None
         return stairs_obstacle_off(
@@ -482,6 +774,51 @@ class OutdoorExecutor(Executor):
             return
         self.obstacle_scan_pub.publish(scan)
 
+    def navigation_progress(self, now, task, pose, health):
+        progress = dict(getattr(self, 'execution_progress', {}))
+        active = bool(task and task['state'] not in TERMINAL)
+        guidance = getattr(self, 'turn_guidance', None)
+        valid_pose = active and guidance is not None and health.get('tf') and health.get('localization') and health.get('heading')
+        waypoint = guidance.next_waypoint(pose) if valid_pose else None
+        waiting = progress.get('waiting_since')
+        action = 'idle'
+        if active:
+            if task.get('cancel_requested') or task['state'] == 'canceling':
+                action = 'stopping'
+            elif not all(health.get(k) for k in ('localization', 'heading', 'tf')):
+                action = 'waiting_localization'
+            elif not all(health.values()):
+                action = 'waiting_health'
+            elif task.get('intervals') and not (task.get('gait_status') or {}).get('motion_allowed'):
+                action = 'waiting_gait'
+            elif waiting is not None:
+                action = 'waiting_path'
+            elif progress.get('phase') == 'aligning':
+                action = 'aligning'
+            else:
+                action = {'navigating': 'following', 'replanning': 'replanning'}.get(task['state'], 'planning')
+        obstacle, hit = 'idle', None
+        if active:
+            if self.stairs_active():
+                obstacle = 'disabled'
+            elif not all(health.get(k) for k in ('lidar', 'global_map', 'localization', 'tf')):
+                obstacle = 'stale'
+            elif not progress.get('path'):
+                obstacle = 'unknown'
+            else:
+                hit = self.path_obstruction(progress['path'], pose)
+                obstacle = 'blocked' if hit else 'clear'
+        bearing = waypoint.get('yaw_rad') if waypoint else None
+        error = (math.atan2(math.sin(bearing-pose['yaw']), math.cos(bearing-pose['yaw']))
+                 if bearing is not None else None)
+        return dict(active=active, action=action, obstacle_state=obstacle, obstruction=hit,
+                    next_waypoint=waypoint, heading_error_rad=error,
+                    waypoint_distance_m=math.hypot(waypoint['x']-pose['x'], waypoint['y']-pose['y']) if waypoint else None,
+                    reference_deviation_m=guidance.reference_deviation(pose) if valid_pose else None,
+                    waiting_s=max(0., now-waiting) if active and waiting is not None else 0.,
+                    update_count=progress.get('update_count', 0), update_reason=progress.get('update_reason'),
+                    update_age_s=max(0., now-progress['updated_at']) if progress.get('updated_at') is not None else None)
+
     def status(self, include_task=True):
         now = time.monotonic()
         c = self.config
@@ -494,8 +831,6 @@ class OutdoorExecutor(Executor):
             k: now - self.stats.get(k, -math.inf) < limit
             for k, limit in (("lidar", t), ("global_map", 3), ("local_map", t))
         }
-        health["lidar"] = not c.get("lidar_enabled", True) or health["lidar"]
-        health["camera"] = not c.get("camera_enabled", False) or now-self.stats.get("camera", -math.inf) < t
         health.update(
             localization=continuation_allowed(g, owned, c["allow_float_during_fixed_task"])
             and now-self.geo_at < c.get('localization_timeout_s', 3.0),
@@ -508,14 +843,14 @@ class OutdoorExecutor(Executor):
                     "calibrated",
                     "antenna_offset_confirmed",
                     "footprint_confirmed",
+                    "cloud_frame_confirmed",
                 )
-            ) and (not c.get("lidar_enabled", True) or c["cloud_frame_confirmed"])
-              and (not c.get("camera_enabled", False) or c["camera_frame_confirmed"]),
+            ),
             motion_enabled=c["motion_enabled"],
             chassis=not c["require_chassis_ready"]
             or (chassis_prepared(self.chassis, now-self.chassis_at)
-                if self.runtime.get('gait_switching_enabled', False)
-                else self.chassis.get('ready') is True and now-self.chassis_at < t),
+                if self.runtime.get("gait_switching_enabled", False)
+                else self.chassis.get("ready") is True and now-self.chassis_at < t),
             production_mode=True,
             sensor_extrinsics=bool(g.get("extrinsics", {}).get("ready")),
             service_active=self.service_active,
@@ -538,36 +873,53 @@ class OutdoorExecutor(Executor):
             health[name] = value and now - stamp < 5
         pose = self.pose()
         health["tf"] = pose is not None and pose["age_s"] < c.get("pose_timeout_s", 3.0)
+        guidance = getattr(self, "turn_guidance", None)
+        next_waypoint = (guidance.next_waypoint(pose)
+                         if guidance is not None and health["tf"] and owned
+                         and owned["state"] in ("planning", "navigating", "replanning")
+                         and not owned.get("cancel_requested") else None)
         return {
-            "decision_cycle": {**self.cycle.report,"ready":bool(self.cycle.report.get('ready') and self.cycle.allowed())} if self.cycle is not None else None,
             "schema_version": 1,
             "ready": all(health.values()),
             "health": health,
+            **({"input_age_s": self.input_ages(now)} if c.get("low_latency_inputs") else {}),
             "localization_grade": g.get("grade"),
             "localization_data_fresh": now-self.geo_at < c.get('localization_timeout_s', 3.0),
             "fusion": g.get("fusion"),
             "imu_stream": g.get("imu_stream") if now-self.geo_at < c.get('localization_timeout_s', 3.0) else None,
             "new_task_ready": g.get("grade") in ("fixed", "float") and all(health.values()),
             "coordinate_reference": g.get("coordinate_reference"),
-            "terrain_status": self.terrain.result if self.terrain is not None else None,
             "gait_status": owned.get("gait_status") if owned else None,
             "obstacles_from_lidar": not self.stairs_active(),
             "gait_switching_enabled": self.runtime.get("gait_switching_enabled", False),
             "local_avoidance_enabled": not self.owner or self.controller_id() == "FollowPath",
             "heading": g.get("heading"),
+            "heading_calibration": self.heading_survey.snapshot(),
+            "saved_heading_calibration": g.get('heading_calibration'),
+            "rtk": g.get("rtk") if now-self.geo_at < c.get("localization_timeout_s", 3.0) else None,
+            "chassis": {**self.chassis, "fresh": 0 <= now-self.chassis_at < t},
             "feedback": g.get("feedback"),
             "pose": pose,
+            "next_waypoint": next_waypoint,
+            "navigation_progress": self.navigation_progress(now, owned, pose, health),
             "command_topic": self.runtime["velocity_output_topic"],
             "not_ready_reasons": [k for k, v in health.items() if not v],
             "measured_velocity": list(self.velocity)
             if all(math.isfinite(v) for v in self.velocity)
+            else None,
+            # Signed body twist for displays; the magnitudes above drive the stop checks.
+            "measured_twist": list(self.odom_twist)
+            if all(math.isfinite(v) for v in self.odom_twist)
             else None,
             "velocity_fresh": now - self.velocity_at < c.get("localization_timeout_s", 3.0),
             "task": self.tasks.snapshot() if include_task else None,
         }
 
     def submit(self, payload):
-        return submit(self, payload)
+        with self.state_lock:
+            if self.heading_survey.active:
+                raise ApiError(409, '请先结束航向校准')
+            return submit(self, payload)
 
     def set_active(self, active):
         with self.state_lock:
@@ -589,6 +941,7 @@ class OutdoorExecutor(Executor):
             and s["goal"]["x"] == p.x
             and s["goal"]["y"] == p.y
             and self.status(False)["ready"]
+            and not self.heading_survey.active
             and self.geo.get("grade") in ("fixed", "float")
             else GoalResponse.REJECT
         )
@@ -603,8 +956,6 @@ class OutdoorExecutor(Executor):
         if bytes(handle.goal_id.uuid).hex() not in self.tasks.tasks:
             handle.abort()
             return NavigateToPose.Result()
-        if self.cycle is not None:
-            return await self.cycle.execute(handle)
         return await super().execute(handle)
 
     async def wait_for_arrival_confirmation(self, task_id):
@@ -637,23 +988,30 @@ class OutdoorExecutor(Executor):
         tolerance = self.tasks.snapshot(task_id)["arrival_tolerance_m"]
         if tolerance is None:
             raise RuntimeError("Task has no GNSS acceptance policy")
-        if not self.controller_parameters.service_is_ready():
-            raise RuntimeError("Controller parameter service is unavailable")
-        req = SetParametersAtomically.Request()
-        req.parameters = [
-            Parameter(
-                "goal_checker.xy_goal_tolerance", value=float(min(tolerance, 0.5))
-            ).to_parameter_msg()
-        ]
-        result = await self.result(self.controller_parameters.call_async(req), task_id)
-        if not result.result.successful:
-            raise RuntimeError("Controller rejected the task arrival tolerance")
-        if getattr(self, "terrain", None) is not None:
-            self.terrain.prepared_task = task_id
+        configured = self.config["controller_goal_tolerance_m"]
+        effective = min(tolerance, configured)
+        self.effective_goal_tolerance = effective
+        self.leg_goal_tolerance_used = None
+        if effective < configured or getattr(self, "controller_tolerance_overridden", False):
+            if not self.controller_parameters.service_is_ready():
+                raise RuntimeError("Controller parameter service is unavailable")
+            req = SetParametersAtomically.Request()
+            req.parameters = [
+                Parameter("goal_checker.xy_goal_tolerance", value=float(effective)).to_parameter_msg()
+            ]
+            # Keep restoration pending even when the request succeeds after our deadline.
+            self.controller_tolerance_overridden = True
+            result = await self.result(self.controller_parameters.call_async(req), task_id)
+            if not result.result.successful:
+                raise RuntimeError("Controller rejected the task arrival tolerance")
+            self.controller_tolerance_overridden = effective < configured
 
     async def guided_path(self, guidance, window, position, task_id):
         if self.controller_id() != "StairsFollowPath":
             path = await super().guided_path(guidance, window, position, task_id)
+            if not guidance.segmented and path is not None and path.header.frame_id == 'map':
+                straighten(path.poses, self.global_map, self.config['footprint_radius_m'],
+                           self.get_clock().now().nanoseconds / 1e9, self.config['sensor_timeout_s'])
         else:
             path = self.stairs_path(guidance, window, position)
         goal = self.tasks.snapshot(task_id)["goal"]
@@ -671,7 +1029,8 @@ class OutdoorExecutor(Executor):
         path = NavPath()
         path.header.frame_id = "map"
         path.header.stamp = self.get_clock().now().to_msg()
-        vertices = [position, *(guidance.points[i] for i in window)]
+        indices = through_checkpoints(guidance.points, guidance.checkpoints, window, position)
+        vertices = [position, *(guidance.points[i] for i in indices)]
         points = [position]
         for a, b in zip(vertices, vertices[1:]):
             steps = max(1, math.ceil(math.hypot(b['x']-a['x'], b['y']-a['y'])/.1))
@@ -711,7 +1070,6 @@ def main():
         executor.shutdown(timeout_sec=20)
         node.tf_listener.executor.shutdown()
         node.tf_listener.dedicated_listener_thread.join()
-        node.tf_node.destroy_node()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

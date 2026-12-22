@@ -5,48 +5,31 @@ import math
 import os
 from pathlib import Path
 import re
+import yaml
 
-from .nav2_parameters import prepare, projection_config
-from .ground_reference import load_ground_reference
+from .recorder import validate as validate_record
 
 DEFAULTS = {
-    "lidar_enabled": True,
-    "camera_enabled": False,
-    "camera_geometry_enabled": True,
-    "camera_geometry_backend": "legacy",
-    "camera_blind_zone_m": 0.0,
-    "camera_max_range_m": 4.0,
-    "camera_frame_confirmed": False,
-    # Mount pose of the depth camera in base_link: the driver publishes its own
-    # link -> optical frames, so only this one static transform is missing.
-    "camera_frame": "camera_gemini330_link",
-    "camera_mount_xyz_m": [0.0, 0.0, 0.0],
-    "camera_mount_rpy_deg": [0.0, 0.0, 0.0],
-    "camera_expected_ground_z_m": None,
-    "camera_ground_tolerance_m": 0.05,
-    "camera_ground_z_min_m": -0.45,
-    "camera_ground_z_max_m": 0.15,
-    "camera_static_min_hits": 4,
-    "camera_static_dwell_s": 0.6,
-    "camera_static_gap_s": 0.35,
-    "camera_static_cell_m": 0.15,
-    "camera_static_drift_m": 0.12,
     "sensor_timeout_s": 1.0,
     "pose_timeout_s": 3.0,
     "localization_timeout_s": 3.0,
     "command_timeout_s": 0.5,
     "navigation_recovery_timeout_s": 15.0,
-    "fixed_arrival_m": 3.0,
-    "float_arrival_m": 3.0,
+    "fixed_arrival_m": 1.0,
+    "float_arrival_m": 1.0,
     "max_speed_mps": 0.4,
     "max_angular_speed_rps": 0.4,
+    "min_angular_speed_rps": 0.0,
+    "nav2_angular_deadband_rps": 0.0,
     "footprint_radius_m": 0.6,
     "cloud_min_height_m": -0.3,
     "cloud_max_height_m": 0.7,
     "cloud_min_height_near_m": 0.2,
     "cloud_min_height_far_m": 0.5,
     "cloud_height_ramp_m": 8.0,
-    "lidar_height_m": None,
+    "lidar_height_m": 0.42,
+    "ranger_mid360": False,
+    "low_latency_inputs": False,
     "stairs_disable_obstacle_layer": True,
     "scan_range_min_m": 0.5,
     "planner_patience_s": 60.0,
@@ -54,6 +37,10 @@ DEFAULTS = {
     "stopped_linear_mps": 0.10,
     "stopped_angular_rps": 0.06,
     "stop_hold_s": 1.0,
+    "gait_boundary_tolerance_m": .25,
+    "corner_turn_degrees": 55.0,
+    "corner_support_m": .8,
+    "align_yaw_tolerance_rad": math.radians(10),
     "gait_switch_timeout_s": 5.0,
     "gait_prepare_timeout_s": 15.0,
     "transform_tolerance_s": 3.0,
@@ -75,31 +62,8 @@ DEFAULTS = {
     "heading_source": "wit_imu",
 }
 TOPICS = {
-    "cycle_costmap": "/outdoor/cycle/costmap",
-    "cycle_ack": "/outdoor/cycle/costmap_ack",
-    "imu": "/wit_10axis/data",
-    "visual_terrain": "/outdoor/vision/terrain",
-    "lidar_terrain": "/outdoor/lidar/terrain",
-    "terrain_state": "/outdoor/terrain_state",
-    "filtered_cloud": "/outdoor/cloud_for_scan",
-    "camera_rgb": "/camera_gemini330/color/image_raw",
-    "camera_depth": "/camera_gemini330/depth/image_raw",
-    "camera_depth_info": "/camera_gemini330/depth/camera_info",
-    "camera_color_info": "/camera_gemini330/color/camera_info",
-    "camera_obstacles": "/outdoor/direct_nav/visual_obstacles",
-    "camera_ground": "/outdoor/direct_nav/observed_ground",
-    "camera_status": "/outdoor/direct_nav/depth_status",
-    "camera_semantics": "/outdoor/vision/current_grid",
-    "camera_road_mask": "/outdoor/vision/road_mask",
-    "camera_labels": "/outdoor/vision/semantic_labels",
-    "camera_confidence": "/outdoor/vision/semantic_confidence",
-    "camera_segmentation_status": "/semantic/segmentation_status",
-    "camera_overlay": "/semantic/debug_overlay",
-    "camera_costmap": "/outdoor/vision/filtered_costmap",
-    "camera_scan": "/outdoor/camera_scan",
-    "cloud": "/airy_201/points",
+    "cloud": "/outdoor/points",
     "scan": "/outdoor/scan",
-    "obstacle_scan": "/outdoor/obstacle_scan",
     "odom": "/outdoor/odom",
     "localization": "/outdoor/localization",
     "chassis": "/outdoor/chassis_status",
@@ -119,53 +83,20 @@ def topic(value):
 def validate(config, base=None):
     if not isinstance(config, dict):
         raise ValueError("Service config must be an object")
-    allowed = {"ground_height_file", "decision_cycle", "terrain", "params_file", "provider_ids", "topic_remap", "semantic_segmentation",
-               "policy", "scan_projection", "velocity_output_topic", "gait_switching_enabled",
-               "gait_output_topic", "global_grid", "run_dir", "http_port", "action_wait_s", "worker_python"}
-    if set(config) - allowed:
-        raise ValueError("Unknown service config fields: " + str(sorted(set(config) - allowed)))
-    for field in ("policy", "topic_remap", "provider_ids", "terrain"):
-        if not isinstance(config.get(field, {}), dict):
-            raise ValueError(field + " must be a mapping")
-    providers = config.get("provider_ids", {})
-    if set(providers) - {"cloud", "odom", "localization", "chassis", "camera", "imu"} or any(not isinstance(v, str) for v in providers.values()):
-        raise ValueError("Unknown provider role or non-string provider id")
-    if type(config.get("http_port", 19975)) is not int or not 1024 <= config.get("http_port", 19975) <= 65535:
-        raise ValueError("http_port must be an integer in [1024, 65535]")
-    wait = config.get("action_wait_s", 45.)
-    if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not math.isfinite(wait) or wait <= 0:
-        raise ValueError("action_wait_s must be finite and positive")
-    for field in ("run_dir", "worker_python"):
-        if field in config and (not isinstance(config[field], str) or not config[field].strip()):
-            raise ValueError(field + " must be a nonempty path")
-    base = Path(base or os.environ.get("RBNX_INVOCATION_CWD", ".")).expanduser().resolve()
-    ground_file, ground = load_ground_reference(config, base)
-    config = {**config, "ground_height_file": ground_file,
-              "policy": {**config.get("policy", {}), "camera_expected_ground_z_m": ground,
-                         "lidar_height_m": -ground},
-              "terrain": {**config.get("terrain", {}), "ground_z_m": ground}}
-    if not isinstance(config.get("params_file"), str):
-        raise ValueError("params_file must be a path string")
-    path = Path(config.get("params_file", "")).expanduser()
+    base = Path(base or os.environ.get("RBNX_INVOCATION_CWD", ".")).resolve()
+    path = Path(config.get("params_file", ""))
     if not config.get("params_file"):
         raise ValueError("params_file is required")
     path = path if path.is_absolute() else base / path
     if not path.is_file():
         raise ValueError("params_file does not exist")
-    from .cycle_config import validate_cycle
-    cycle = validate_cycle(config.get("decision_cycle", {}))
+    params = yaml.safe_load(path.read_text())
+    controller = params["controller_server"]["ros__parameters"]
+    ranger = controller.get("FollowPath", {}).get("plugin") == "outdoor_dwb_critics::DelayAwareDWBController"
     policy = {**DEFAULTS, **config.get("policy", {})}
-    # One localization age budget feeds pose, status and velocity consumers.
-    # Accept the old alias only when it does not create two conflicting limits.
-    configured = config.get("policy", {})
-    if "pose_timeout_s" in configured:
-        if ("localization_timeout_s" in configured
-                and configured["pose_timeout_s"] != configured["localization_timeout_s"]):
-            raise ValueError("Use one localization_timeout_s for pose and localization")
-        policy["localization_timeout_s"] = configured["pose_timeout_s"]
-    policy["pose_timeout_s"] = policy["localization_timeout_s"]
-    policy["gait_prepare_timeout_s"] = configured.get(
-        "gait_prepare_timeout_s", policy["navigation_recovery_timeout_s"])
+    if ranger and "min_angular_speed_rps" not in config.get("policy", {}):
+        # Dec 18 Ranger runtime: floor nonzero output, never raise DWB's sampling minimum.
+        policy["min_angular_speed_rps"] = .01
     if set(policy) - DEFAULTS.keys():
         raise ValueError(
             "Unknown policy keys: " + str(sorted(set(policy) - DEFAULTS.keys()))
@@ -191,6 +122,10 @@ def validate(config, base=None):
         "fixed_arrival_m",
         "float_arrival_m",
         "stop_hold_s",
+        "gait_boundary_tolerance_m",
+        "corner_turn_degrees",
+        "corner_support_m",
+        "align_yaw_tolerance_rad",
         "gait_switch_timeout_s",
         "gait_prepare_timeout_s",
         "footprint_radius_m",
@@ -201,8 +136,12 @@ def validate(config, base=None):
         if policy[key] <= 0:
             raise ValueError(key + " must be positive")
     if not (
-        0 < policy["max_speed_mps"] <= 0.4
+        0 < policy['corner_turn_degrees'] < 180
+        and 0 < policy['align_yaw_tolerance_rad'] < math.pi
+        and 0 < policy["max_speed_mps"] <= 0.4
         and 0 < policy["max_angular_speed_rps"] <= 0.4
+        and 0 <= policy["min_angular_speed_rps"] < policy["max_angular_speed_rps"]
+        and 0 <= policy["nav2_angular_deadband_rps"] < policy["max_angular_speed_rps"]
         and policy["cloud_min_height_m"] < policy["cloud_max_height_m"]
         and 0 <= policy["cloud_min_height_near_m"] <= policy["cloud_min_height_far_m"]
         and policy["cloud_height_ramp_m"] > 0
@@ -219,40 +158,11 @@ def validate(config, base=None):
         "heading_source"
     ] not in ("wit_imu", "configured"):
         raise ValueError("Unsupported feedback source")
-    if not (policy["lidar_enabled"] or policy["camera_enabled"]):
-        raise ValueError("Enable at least one obstacle sensor")
-    from .segmentation import validate_segmentation
-    segmentation = validate_segmentation(config.get("semantic_segmentation", {}), base, policy["camera_enabled"])
-    if policy["camera_geometry_backend"] not in ("legacy", "rtabmap"):
-        raise ValueError("camera_geometry_backend must be legacy or rtabmap")
-    if policy["camera_enabled"] and not (policy["camera_geometry_enabled"] or segmentation["enabled"]):
-        raise ValueError("Camera mode requires geometry detection or semantic segmentation")
-    if not (isinstance(policy["camera_frame"], str) and policy["camera_frame"].strip()
-            and all(isinstance(policy[key], list) and len(policy[key]) == 3
-                    and not any(isinstance(v, bool) or not isinstance(v, (int, float))
-                                or not math.isfinite(v) for v in policy[key])
-                    for key in ("camera_mount_xyz_m", "camera_mount_rpy_deg"))):
-        raise ValueError("camera_frame and camera_mount_xyz_m/camera_mount_rpy_deg must be set")
-    if not 0 <= policy["camera_blind_zone_m"] <= policy["camera_max_range_m"]:
-        raise ValueError("camera_blind_zone_m must be nonnegative and within camera_max_range_m")
-    if not (-.6 <= policy["camera_expected_ground_z_m"] <= -.05
-            and .005 <= policy["camera_ground_tolerance_m"] <= .1
-            and policy["camera_ground_z_min_m"] < policy["camera_ground_z_max_m"]):
-        raise ValueError("Invalid original camera ground calibration")
-    if (type(policy["camera_static_min_hits"]) is not int or policy["camera_static_min_hits"] < 2
-        or min(policy[k] for k in ("camera_static_dwell_s", "camera_static_gap_s", "camera_static_cell_m", "camera_static_drift_m")) <= 0):
-        raise ValueError("Invalid camera stability policy")
     bindings = {**TOPICS, **config.get("topic_remap", {})}
     if set(bindings) - TOPICS.keys():
         raise ValueError("Unknown topic role")
     for value in bindings.values():
         topic(value)
-    if len({bindings[k] for k in ('camera_rgb', 'camera_road_mask', 'camera_labels', 'camera_confidence', 'camera_overlay')}) != 5:
-        raise ValueError('Camera RGB and segmentation outputs must use distinct topics')
-    if bindings["camera_obstacles"] != "/outdoor/direct_nav/visual_obstacles":
-        raise ValueError("Original depth node requires its guarded outdoor observation endpoint")
-    if len({bindings[k] for k in ("cloud", "scan", "obstacle_scan", "camera_scan", "camera_costmap", "camera_obstacles", "camera_ground", "camera_status")}) != 8:
-        raise ValueError("Lidar and camera scan topics must be distinct")
     if bindings["odom"] == "/ODOM":
         raise ValueError("Unreliable manufacturer /ODOM is not a supported input")
     output = topic(
@@ -269,33 +179,44 @@ def validate(config, base=None):
         raise ValueError("gait_switching_enabled must be boolean")
     gait_output = topic(config.get("gait_output_topic", "/robonix/nomotion/outdoor_gait"))
     if gait_output in (*bindings.values(), output, "/GAIT"):
-        raise ValueError("Gait requests need a separate guarded UInt32 output topic")
-    from .terrain_config import validate_terrain
-    if not 0.5 <= policy["camera_max_range_m"] <= 10:
-        raise ValueError("camera_max_range_m must be within [0.5, 10]")
-    normalized = {**config, "params_file": str(path.resolve())}
-    nav2, derived, grid = prepare(normalized, bindings, policy)
-    if cycle["enabled"]:
-        internal = {bindings['cycle_costmap'],bindings['cycle_ack']}
-        inputs = {v for k,v in bindings.items() if k not in ('cycle_costmap','cycle_ack')}
-        if len(internal)!=2 or internal & inputs:
-            raise ValueError('Cycle snapshot and acknowledgment topics must be distinct from sensor inputs')
-        configure_cycle_nav2(nav2, bindings, cycle)
-        grid = dict(origin=[-cycle['grid_half_width_m']]*2,
-                    width=int(math.ceil(2*cycle['grid_half_width_m'])),
-                    height=int(math.ceil(2*cycle['grid_half_width_m'])),
-                    resolution=cycle['grid_resolution_m'],rolling=True)
-    projection = projection_config(config, policy)
-    policy.update(derived)
-    terrain = validate_terrain(config.get("terrain", {}), policy, segmentation, gait_enabled)
-    if cycle["enabled"]:
-        terrain["observation_timeout_s"] = cycle["period_s"]
-    if terrain["enabled"] and terrain["can_climb_stairs"]:
-        from .nav2_parameters import parameters
-        stairs = parameters(nav2, "controller_server").get("StairsFollowPath", {})
-        if (stairs.get("plugin") != "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
-                or stairs.get("use_collision_detection") is not True):
-            raise ValueError("Terrain stairs require StairsFollowPath RPP with use_collision_detection: true")
+        raise ValueError("Gait requests need a separate guarded semantic String output topic")
+    grid = config.get(
+        "global_grid",
+        {
+            "origin": [-100.0, -100.0],
+            "width": 200.0,
+            "height": 200.0,
+            "resolution": 0.1,
+        },
+    )
+    if (
+        not isinstance(grid, dict)
+        or set(grid) - {"origin", "width", "height", "resolution", "rolling"}
+        or not {"origin", "width", "height", "resolution"} <= set(grid)
+        or type(grid.get("rolling", False)) is not bool
+        or not isinstance(grid["origin"], list)
+        or len(grid["origin"]) != 2
+    ):
+        raise ValueError("Invalid global_grid")
+    for value in [*grid["origin"], grid["width"], grid["height"], grid["resolution"]]:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+        ):
+            raise ValueError("Invalid grid value")
+    if (
+        min(grid["width"], grid["height"], grid["resolution"]) <= 0
+        or grid["width"] * grid["height"] / grid["resolution"] ** 2 > 16000000
+    ):
+        raise ValueError("Invalid grid dimensions")
+    if ranger:
+        grid = {"rolling": True, **grid}
+    tolerance = controller.get("goal_checker", {}).get("xy_goal_tolerance", .25)
+    if type(tolerance) not in (int, float) or not math.isfinite(tolerance) or tolerance < 0:
+        raise ValueError("Invalid controller goal tolerance")
+    policy["controller_goal_tolerance_m"] = float(tolerance)
+    record = validate_record(config.get("record"))
     return {
         **config,
         "params_file": str(path.resolve()),
@@ -304,35 +225,11 @@ def validate(config, base=None):
         "velocity_output_topic": output,
         "gait_switching_enabled": gait_enabled,
         "gait_output_topic": gait_output,
-        "global_grid": grid,  # Compatibility view derived from the deployment YAML.
-        "nav2_params": nav2,
-        "scan_projection": projection,
-        "semantic_segmentation": segmentation,
-        "terrain": terrain,
-        "decision_cycle": cycle,
-        **({"run_dir": str((base / Path(config["run_dir"]).expanduser()).resolve())} if "run_dir" in config else {}),
+        "global_grid": grid,
+        "ranger_segments": ranger,
+        "record": record,
     }
 
 
 def load_runtime(path):
     return json.loads(Path(path).read_text())
-
-def configure_cycle_nav2(nav2, topics, cycle):
-    """Explicit opt-in replaces live sensor layers with one frozen odom snapshot."""
-    from .nav2_parameters import parameters
-    local = parameters(nav2, 'local_costmap')
-    if 'camera_layer' in local['plugins']:
-        local['camera_layer']['max_age_s'] = cycle['period_s']
-    block = parameters(nav2, 'global_costmap')
-    extras=set(block['plugins'])-{'lidar_layer','camera_layer','inflation_layer'}
-    if extras:
-        raise ValueError('Decision cycle cannot freeze additional costmap layers: '+str(sorted(extras)))
-    block['global_frame']='odom'
-    block['rolling_window']=True
-    block['width']=block['height']=int(math.ceil(2*cycle['grid_half_width_m']))
-    block['resolution']=cycle['grid_resolution_m']
-    block['origin_x']=block['origin_y']=-cycle['grid_half_width_m']
-    block['plugins']=['cycle_layer','inflation_layer']
-    block['cycle_layer']={'plugin':'outdoor_camera_layer::CameraLayer','enabled':True,
-        'grid_topic':topics['cycle_costmap'],'ack_topic':topics['cycle_ack'],
-        'max_age_s':cycle['period_s']}

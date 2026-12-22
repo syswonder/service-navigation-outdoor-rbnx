@@ -6,7 +6,7 @@ import time
 import signal
 from rclpy.signals import SignalHandlerOptions
 from .configuration import load_runtime
-from .core.scan_health import healthy_scan
+from .core.scan_health import acquisition_monotonic, healthy_scan
 
 import rclpy
 from geometry_msgs.msg import Twist
@@ -18,7 +18,7 @@ from std_msgs.msg import String
 
 class Watchdog(Node):
     def __init__(self):
-        super().__init__("lynx_command_watchdog")
+        super().__init__("outdoor_command_watchdog")
         self.declare_parameter("robot_config", "")
         self.declare_parameter("diagnostic", False)
         self.diagnostic = self.get_parameter("diagnostic").value
@@ -30,19 +30,18 @@ class Watchdog(Node):
             0.0,
         )
         self.ready = False
-        self.camera_at = 0.0
         self.conflict = False
         self.pub = self.create_publisher(
             Twist, "/outdoor/diagnostic_cmd_vel" if self.diagnostic else "/cmd_vel", 10
         )
         self.status_pub = self.create_publisher(String, "/outdoor/command_status", 10)
-        self.create_subscription(Twist, "/outdoor/safe_command", self.receive, 10)
+        depth = 1 if self.config.get("low_latency_inputs") else 10
+        self.create_subscription(Twist, "/outdoor/safe_command", self.receive, depth)
         self.create_subscription(String, "/outdoor/localization", self.geo, 10)
         self.create_subscription(
             LaserScan, "/outdoor/scan", self.scan, qos_profile_sensor_data
         )
         self.create_timer(0.05, self.tick)
-        self.create_subscription(LaserScan, "/outdoor/camera_scan", self.camera_scan, qos_profile_sensor_data)
         self.create_timer(1.0, self.check_owners)
 
     def check_owners(self):
@@ -75,7 +74,7 @@ class Watchdog(Node):
     def scan(self, msg):
         now_s = self.get_clock().now().nanoseconds / 1e9
         if healthy_scan(msg, now_s, self.config["sensor_timeout_s"]):
-            self.scan_at = time.monotonic()
+            self.scan_at = max(self.scan_at, acquisition_monotonic(msg, now_s, time.monotonic()))
 
     def tick(self):
         now = time.monotonic()
@@ -86,8 +85,7 @@ class Watchdog(Node):
             "motion_disabled": self.config["motion_enabled"],
             "localization_unready": self.ready,
             "localization_stale": now - self.geo_at < self.config.get("localization_timeout_s", 3.0),
-            "scan_stale": not self.config.get("lidar_enabled", True) or now - self.scan_at < self.config["sensor_timeout_s"],
-            "camera_stale": not self.config.get("camera_enabled", False) or now-getattr(self, "camera_at", 0) < self.config["sensor_timeout_s"],
+            "scan_stale": now - self.scan_at < self.config["sensor_timeout_s"],
             "command_stale": now - self.command_at < self.config["command_timeout_s"],
         }
         blockers = [reason for reason, passed in checks.items() if not passed]
@@ -100,10 +98,16 @@ class Watchdog(Node):
             if all(math.isfinite(v) for v in (x, y, z)):
                 # No reverse or lateral motion until rear coverage is validated.
                 output.linear.x = max(0.0, min(self.config["max_speed_mps"], x))
-                output.angular.z = max(
+                z_clamped = max(
                     -self.config["max_angular_speed_rps"],
                     min(self.config["max_angular_speed_rps"], z),
                 )
+                # The chassis has a turn dead-zone: commands below this are
+                # ignored, so lift any non-zero turn above the dead-zone.
+                min_w = self.config.get("min_angular_speed_rps", 0.0)
+                if z_clamped and abs(z_clamped) < min_w:
+                    z_clamped = min_w if z_clamped > 0 else -min_w
+                output.angular.z = z_clamped
             else:
                 blockers.append("nonfinite_command")
         self.pub.publish(output)
@@ -114,19 +118,12 @@ class Watchdog(Node):
                         "conflict": self.conflict,
                         "diagnostic": self.diagnostic,
                         "output_topic": self.pub.topic_name,
+                        "output": {"v": output.linear.x, "w": output.angular.z},
                         "blocked_reasons": blockers,
                     }
                 )
             )
         )
-
-    def camera_scan(self, msg):
-        if not msg.header.frame_id:
-            self.camera_at = -math.inf
-            return
-        if healthy_scan(msg, self.get_clock().now().nanoseconds / 1e9,
-                        self.config["sensor_timeout_s"], allow_filtered_empty=True):
-            self.camera_at = time.monotonic()
 
     def destroy_node(self):
         if rclpy.ok():

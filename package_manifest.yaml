@@ -9,9 +9,11 @@ build: bash scripts/build.sh
 start: bash scripts/start.sh
 stop: bash scripts/stop.sh
 capabilities:
-  - name: robonix/service/navigation_outdoor/driver
-    transport: grpc
   - name: robonix/service/navigation_outdoor/follow_reference
+    transport: [grpc, mcp]
+  - name: robonix/service/navigation_outdoor/follow_reference/status
+    transport: [grpc, mcp]
+  - name: robonix/service/navigation_outdoor/follow_reference/cancel
     transport: [grpc, mcp]
   - name: robonix/service/navigation_outdoor/status
     transport: [grpc, mcp]
@@ -21,3 +23,7 @@ capabilities:
     transport: [grpc, mcp]
   - name: robonix/service/navigation_outdoor/costmap
     transport: ros2
+  - name: robonix/service/navigation_outdoor/snapshot
+    transport: grpc
+  - name: robonix/service/navigation_outdoor/calibrate_heading
+    transport: grpc

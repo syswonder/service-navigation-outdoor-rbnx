@@ -1,5 +1,5 @@
 import math
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 
 
@@ -36,7 +36,6 @@ def projection(point, points):
     if best is None:
         raise ValueError("A polyline requires at least two points")
     return best
-
 
 
 def entered_next_segment(point, a, b, c):
@@ -125,14 +124,105 @@ def observed_obstacle(point, grid, robot, now_s, timeout_s=3.0, scan=None):
             and grid.data[row*meta.width+col] >= 99)
 
 
-class SampledPolyline(Sequence):
-    """Two-metre route stations computed on demand from the retained corners."""
+def gait_boundary_points(reference, intervals):
+    """Interpolate the recorded stations where gait changes, not ordinary samples."""
+    stations = sorted({a['end_m'] for a, b in zip(intervals, intervals[1:])
+                       if a['gait'] != b['gait']})
+    points, offset = [], 0.
+    for a, b in zip(reference, reference[1:]):
+        length = distance(a, b)
+        if length <= 1e-6:
+            continue
+        for station in stations:
+            if offset < station <= offset + length + 1e-6:
+                ratio = min(1., (station-offset)/length)
+                points.append({k: a[k]+ratio*(b[k]-a[k]) for k in ('x', 'y')})
+        offset += length
+    return points
 
-    def __init__(self, corners):
+
+def through_checkpoints(points, checkpoints, window, position, reach_m=3.0):
+    """Extend a controller path past a gait boundary it would otherwise stop on.
+
+    A leg that ends exactly on a boundary can be shorter than the robot's
+    turning circle. Pure pursuit then circles the boundary point instead of
+    crossing it: on the campus stairs the robot orbited the stair entry at the
+    0.4 rad/s limit until it drifted off the steps. The gait schedule switches
+    by measured station, so the controller path may run through the boundary.
+    """
+    indices = list(window)
+    if not indices or indices[-1] not in checkpoints:
+        return indices
+    while indices[-1] + 1 < len(points) and indices[-1] + 1 not in checkpoints:
+        indices.append(indices[-1] + 1)
+        point = points[indices[-1]]
+        if math.hypot(point["x"] - position["x"], point["y"] - position["y"]) >= reach_m:
+            break
+    return indices
+
+
+def arrived_at_checkpoint(position, previous, checkpoint, tolerance, lateral_m=0.5):
+    """The boundary counts as reached when the robot is on it or already past it.
+
+    A gait boundary is a line across the route, not a spot: once the robot has
+    crossed it (within ``lateral_m`` of it) it must be able to advance even if
+    the exact station point was never touched. Otherwise a replan that restarts
+    the schedule behind the robot re-requests the previous gait while the
+    chassis already switched, and confirmation never matches. The gait schedule
+    allows a wider lateral band: the stairs gait cannot rotate in place, so a
+    robot that overshoots at a stair exit never gets back on the line and stays
+    in the stairs gait forever.
+    """
+    if distance(position, checkpoint) <= tolerance:
+        return True
+    dx, dy = checkpoint["x"] - previous["x"], checkpoint["y"] - previous["y"]
+    length = math.hypot(dx, dy)
+    if not length:
+        return False
+    px, py = position["x"] - checkpoint["x"], position["y"] - checkpoint["y"]
+    return px * dx + py * dy >= 0 and abs(px * dy - py * dx) / length <= lateral_m
+
+
+def leg_goal_tolerance(ends_at_checkpoint, configured, boundary_tolerance):
+    """A leg that stops at a gait boundary must be driven, not declared reached.
+
+    The controller's goal checker keeps its own tolerance (0.5 m on this
+    deployment); a checkpoint closer than that would report "reached" while the
+    robot is still short of the boundary and the window would never advance.
+    """
+    if ends_at_checkpoint:
+        return min(configured, boundary_tolerance * 0.5)
+    return configured
+
+
+def insert_checkpoints(reference, checkpoints):
+    """Keep checkpoint order while inserting stations that are between survey points."""
+    if len(reference) < 2:
+        return list(reference)
+    result, pending = [], list(checkpoints)
+    for a, b in zip(reference, reference[1:]):
+        if not result or distance(result[-1], a) > 1e-6:
+            result.append(a)
+        while pending:
+            hit = projection(pending[0], [a, b])
+            if hit['distance_m'] > 1e-5:
+                break
+            point = pending.pop(0)
+            if distance(result[-1], point) > 1e-6:
+                result.append(point)
+    if not result or distance(result[-1], reference[-1]) > 1e-6:
+        result.append(reference[-1])
+    return result
+
+
+class SampledPolyline(Sequence):
+    """Route stations computed on demand from the retained corners."""
+
+    def __init__(self, corners, max_step=.5):
         self.corners = corners
         self.indices = [0]
         for a, b in zip(corners, corners[1:]):
-            self.indices.append(self.indices[-1] + max(1, math.ceil(distance(a, b) / 2.0)))
+            self.indices.append(self.indices[-1] + max(1, math.ceil(distance(a, b) / max_step)))
         self.remaining = [0.0] * len(corners)
         for i in range(len(corners) - 2, -1, -1):
             self.remaining[i] = distance(corners[i], corners[i + 1]) + self.remaining[i + 1]
@@ -160,23 +250,23 @@ class SampledPolyline(Sequence):
 
 
 class RouteGuidance:
-    """Ordered, short planning legs; road geometry is guidance, never map data.
+    """Ordered shape guides with dense stations retained for stair tracking."""
 
-    Simplify survey noise before subdividing long edges. Progress only visits the
-    next leg, never the globally nearest road (which can be a later parallel arm
-    of a U). A rolling window has several legs, so RPP drives through the via
-    points rather than treating every road vertex as a stopping goal.
-    """
-
-    def __init__(self, reference, start, goal):
+    def __init__(self, reference, start, goal, checkpoints=(), checkpoint_tolerance=.25,
+                 turn_degrees=None, turn_support_m=.8, segmented=False):
         points = []
+        reference = insert_checkpoints(reference, checkpoints)
+        self.checkpoint_tolerance = checkpoint_tolerance
         for point in [start, *reference, goal]:
             point = validate_point(point)
             if not points or distance(points[-1], point) > 1e-6:
                 points.append(point)
         # Iterative Ramer-Douglas-Peucker, retaining bends to within 5 cm.
         keep = {0, len(points) - 1}
-        pending = [(0, len(points) - 1)]
+        keep.update(i for i, point in enumerate(points)
+                    if any(distance(point, checkpoint) < 1e-6 for checkpoint in checkpoints))
+        anchors = sorted(keep)
+        pending = list(zip(anchors, anchors[1:]))
         while pending:
             a, b = pending.pop()
             if b - a < 2:
@@ -190,12 +280,102 @@ class RouteGuidance:
                 middle = a + 1 + offset
                 keep.add(middle)
                 pending.extend(((a, middle), (middle, b)))
+        offsets = [0.]
+        for a, b in zip(points, points[1:]):
+            offsets.append(offsets[-1]+distance(a, b))
+        approach = distance(start, reference[0]) if reference else 0.
+        self.source_stations = [offsets[i]-approach for i in sorted(keep)]
+        self.route_revision = None
+        self.matched_station = None
         corners = [points[i] for i in sorted(keep)]
-        self.points = SampledPolyline(corners)
+        self.segmented = segmented
+        self.points = SampledPolyline(corners, 4.0 if segmented else .5)
         self.bends = set(self.points.indices[1:])
         self.index = min(1, len(self.points) - 1)
         self.skipped = set()
         self.adjusted = {}
+        self.checkpoints = {index for index in self.points.indices
+                            if any(distance(self.points[index], p) < 1e-6 for p in checkpoints)}
+        self.turns = {}
+        self.completed_turns = set()
+        if turn_degrees is not None:
+            for i in range(1, len(corners)-1):
+                corner = corners[i]
+                def support(step):
+                    previous, remaining, j = corner, turn_support_m, i+step
+                    while 0 <= j < len(corners):
+                        point = corners[j]
+                        length = distance(previous, point)
+                        if length >= remaining:
+                            ratio = remaining/length
+                            return {k:previous[k]+ratio*(point[k]-previous[k]) for k in ('x','y')}
+                        remaining -= length
+                        previous, j = point, j+step
+                    return previous
+                before, after = support(-1), support(1)
+                def heading(a,b):
+                    return math.atan2(b['y']-a['y'], b['x']-a['x'])
+                def difference(a,b):
+                    return abs(math.degrees(math.atan2(math.sin(a-b),math.cos(a-b))))
+                incoming, outgoing = heading(before,corner), heading(corner,after)
+                local_in, local_out = heading(corners[i-1],corner), heading(corner,corners[i+1])
+                # A continuous curve has small local turns even if its total bend is large.
+                if (difference(incoming,outgoing) >= turn_degrees
+                        and difference(local_in,local_out) >= turn_degrees
+                        and difference(incoming,local_in) <= 25
+                        and difference(outgoing,local_out) <= 25):
+                    self.turns[self.points.indices[i]] = outgoing
+        self.checkpoints.update(self.turns)
+
+    def sync_route(self, route):
+        """Use the gait scheduler's location, including confirmed backwards relocation."""
+        if not route.ready or len(self.source_stations) < 2:
+            return
+        station = route.station
+        end = min(len(self.source_stations)-1, max(1, bisect_right(self.source_stations, station)))
+        a, b = self.source_stations[end-1:end+1]
+        fraction = min(1., max(0., (station-a)/(b-a))) if b > a else 1.
+        low, high = self.points.indices[end-1:end+1]
+        index = min(len(self.points)-1, low+int(fraction*(high-low))+1)
+        relocated = route.revision != self.route_revision
+        if relocated:
+            self.completed_turns = {i for i in self.turns
+                                    if self.source_stations[self.points.indices.index(i)] < station-self.checkpoint_tolerance}
+            self.skipped.clear()
+            self.adjusted.clear()
+        else:
+            # Rearm only after returning to the incoming leg, not on boundary jitter.
+            self.completed_turns = {i for i in self.completed_turns
+                                    if station >= self.source_stations[self.points.indices.index(i)]-.8}
+        self.route_revision = route.revision
+        self.matched_station = station
+        turn = self.pending_turn()
+        if relocated:
+            self.index = min(index, turn) if turn is not None else index
+
+    def pending_turn(self):
+        return next((i for i in self.turns if i not in self.completed_turns), None)
+
+    def complete_turn(self, index):
+        self.completed_turns.add(index)
+        self.index = max(self.index, index+1)
+
+    def next_waypoint(self, position):
+        index = self.index
+        # At a turning checkpoint, show the outgoing waypoint while aligning.
+        if (index in self.turns and index not in self.completed_turns
+                and distance(position, self.points[index]) <= self.checkpoint_tolerance):
+            index += 1
+        target = self.target(index)
+        dx, dy = target['x'] - position['x'], target['y'] - position['y']
+        return {'x': target['x'], 'y': target['y'],
+                'yaw_rad': math.atan2(dy, dx) if math.hypot(dx, dy) > 1e-6 else None}
+
+    def reference_deviation(self, position):
+        # Use ordered progress so a nearby crossing cannot select another road.
+        segment = bisect_left(self.points.indices, self.index)
+        corners = self.points.corners
+        return projection(position, [corners[max(0, segment-1)], corners[segment]])['distance_m']
 
     @property
     def final_leg(self):
@@ -207,15 +387,37 @@ class RouteGuidance:
     def target(self, index):
         return self.adjusted.get(index, self.points[index])
 
-    def window(self, position):
-        """Return an ordered ~6 m horizon and its identity for preemption.
+    def window(self, position, sparse=False):
+        """Advance in route order; return one shape guide or a six-metre window.
 
-        Advance before the controller approaches its temporary endpoint. Crossing
-        a station's end-plane also permits an obstacle detour up to 1.5 m away.
-        Neither test can skip ahead to a spatially adjacent, later road segment.
+        Crossing a station's end-plane permits a detour up to 1.5 m away.
+        Neither mode searches a spatially adjacent, later road segment.
         """
+        sparse = sparse and not self.segmented
+        if sparse:
+            self.index = self.points.indices[bisect_left(self.points.indices, self.index)]
         while not self.final_leg:
+            if sparse:
+                self.index = self.points.indices[bisect_left(self.points.indices, self.index)]
+                if self.final_leg:
+                    break
+            if self.index in self.turns and self.index not in self.completed_turns:
+                break
             if self.index in self.skipped:
+                self.index += 1
+                continue
+            if self.index in self.checkpoints:
+                if self.matched_station is not None and self.index not in self.turns:
+                    station = self.source_stations[self.points.indices.index(self.index)]
+                    if self.matched_station < station:
+                        break
+                    self.index += 1
+                    continue
+                if not arrived_at_checkpoint(
+                    position, self.target(self.index - 1), self.points[self.index],
+                    self.checkpoint_tolerance,
+                ):
+                    break
                 self.index += 1
                 continue
             a, b = self.target(self.index - 1), self.target(self.index)
@@ -228,9 +430,11 @@ class RouteGuidance:
             if distance(position, b) > 0.6 and not (crossed and lateral <= 1.5) and not turned:
                 break
             self.index += 1
+        if sparse:
+            return (self.index,)
         end, ahead = self.index, distance(position, self.target(self.index))
         # Bound per-replan action calls even for extremely tightly spaced bends.
-        while end + 1 < len(self.points) and end - self.index < 11:
+        while end not in self.checkpoints and end + 1 < len(self.points) and end - self.index < 11:
             segment = distance(self.points[end], self.points[end + 1])
             if ahead + segment > 6.0 + 1e-6:
                 break

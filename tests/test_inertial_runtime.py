@@ -22,6 +22,7 @@ def fixture():
         release_controller=AsyncMock(return_value=True),
         confirm_stop=AsyncMock(return_value=True),
         gait_tick=Mock(),
+        gait_schedule=None,
         config={"navigation_recovery_timeout_s": 0.1},
         interrupted=Mock(return_value=False),
         pause=AsyncMock(),
