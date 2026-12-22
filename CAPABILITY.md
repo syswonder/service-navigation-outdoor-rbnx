@@ -5,6 +5,14 @@ description: Follow an external map-frame reference route with live obstacle avo
 
 Provides `robonix/service/navigation_outdoor/{follow_reference,status,cancel,stop}` over gRPC/MCP and `costmap` over ROS2. The provider uses the shared `robonix/lifecycle/driver`.
 
+## Speed changes
+
+Use `get_speed_limit` to read both current limits and the common ceiling in m/s. For a change the user must explicitly name flat ground (`terrain="flat"`, 平地) or stairs (`terrain="stairs"`, 楼梯). If the user only says “把速度改成 0.6” or “快一点”, ask “要调整平地速度还是楼梯速度？” and do not write either value. Never infer terrain from current gait or use shell commands to change speed.
+
+Use `set_speed_limit(terrain, speed_mps)` with metres per second, not percentages. `adjust_speed(terrain, direction)` accepts `faster`, `slower` or `normal` for that terrain only. For two explicitly named settings, issue two sequential calls. Check `ok`, then read back both limits. Settings last until service restart and never start navigation. Report rejection or unavailable feedback rather than claiming success.
+
+## Routes
+
 For natural-language outdoor destinations, read Scene's `list_outdoor_targets` and call `resolve_outdoor_target` for the selected target. Pass its `execution_json` unchanged as `follow_reference.request_json`. Executor tracks the accepted run with `follow_reference/status` and stops it with `follow_reference/cancel` when the user cancels the plan. Report arrival after the navigation run succeeds.
 
 `follow_reference(request_json)` accepts a JSON object with `frame_id: map`, finite `reference_path` points, `goal`, and a 32-character lowercase hex `request_id`. Optional `arrival_tolerance_m` and `localization_grade` override task policy. The final reference point must equal the exact goal; yaw is optional. Reuse request_id only for an identical execution. A new execution cancels its predecessor and waits for its measured stop before owning motion.

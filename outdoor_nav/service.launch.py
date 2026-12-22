@@ -40,7 +40,7 @@ def nodes(context):
     nav2_tf = follow["transform_tolerance"]
     controllers["StairsFollowPath"] = {
         "plugin": "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController",
-        "desired_linear_vel": min(.15, robot["max_speed_mps"]),
+        "desired_linear_vel": robot["stairs_speed_mps"],
         # A 0.5 m carrot made the legged plant zig-zag up to 1 m either side of
         # the stair line: one metre of lateral error is a 65 deg bearing, so the
         # command saturated at 0.4 rad/s and the delayed response overshot.
@@ -111,21 +111,12 @@ def nodes(context):
                 origin_x=float(grid["origin"][0]), origin_y=float(grid["origin"][1])
             )
         params[name] = {name: {"ros__parameters": costmap}}
-    params["controller_server"]["ros__parameters"]["FollowPath"].update(
-        max_vel_x=robot["max_speed_mps"], max_speed_xy=robot["max_speed_mps"]
-    )
-    params["velocity_smoother"]["ros__parameters"]["max_velocity"][0] = robot[
-        "max_speed_mps"
-    ]
-    params["controller_server"]["ros__parameters"]["FollowPath"]["max_vel_theta"] = (
-        robot["max_angular_speed_rps"]
-    )
-    params["velocity_smoother"]["ros__parameters"]["max_velocity"][2] = robot[
-        "max_angular_speed_rps"
-    ]
-    params["velocity_smoother"]["ros__parameters"]["min_velocity"][2] = -robot[
-        "max_angular_speed_rps"
-    ]
+    linear, angular = robot["max_speed_mps"], robot["max_angular_speed_rps"]
+    follow.update(max_vel_x=linear, max_speed_xy=linear, max_vel_theta=angular)
+    smoother = params["velocity_smoother"]["ros__parameters"]
+    smoother.setdefault("max_velocity", [0., 0., 0.])[0] = linear
+    smoother["max_velocity"][2] = angular
+    smoother.setdefault("min_velocity", [0., 0., 0.])[2] = -angular
     output = Path(runtime["run_dir"])
     output.mkdir(parents=True, exist_ok=True)
     effective = output / "effective_nav2.yaml"

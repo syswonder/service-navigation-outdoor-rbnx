@@ -134,6 +134,19 @@ def test_nav2_small_angular_commands_are_dropped_not_lifted():
     assert sent[-1].angular.z==0. and sent[-1].linear.x==.2
 
 
+def test_in_place_rotation_is_not_filtered_by_translation_deadband():
+    command=Twist();command.linear.x=0.;command.angular.z=.12
+    sent=[]
+    node=S(align_override=None,stopping=False,owner="task",
+           tasks=S(snapshot=lambda *a,**k:{"cancel_requested":False,"state":"navigating"}),
+           status=lambda *a:{"ready":True},motion_allowed=lambda t:True,hardware=True,
+           config={"command_timeout_s":.5,"nav2_angular_deadband_rps":.15},
+           raw_command=command,raw_received=10.,command_pub=S(publish=sent.append))
+    scope={"time":S(monotonic=lambda:10.1),"Twist":Twist}
+    method("safety_tick",scope)(node)
+    assert sent[-1].angular.z==.12 and sent[-1].linear.x==0.
+
+
 def test_corner_alignment_override_is_not_nav2_deadband_filtered():
     command=Twist();command.angular.z=.05
     sent=[]

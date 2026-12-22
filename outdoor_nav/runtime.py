@@ -40,6 +40,7 @@ from .core.guidance import projection, through_checkpoints
 from .core.scan_gate import stairs_obstacle_off
 from std_srvs.srv import Empty
 from .core.tasks import TaskStore, TERMINAL
+from .core.speed_limit import SpeedLimit
 from .executor import Executor, LATCHED
 from .http import serve, ApiError
 from .requests import submit
@@ -55,6 +56,8 @@ class OutdoorExecutor(Executor):
         Node.__init__(self, "outdoor_execution")
         self.runtime = load_runtime(runtime_file)
         self.config = self.runtime["policy"]
+        self.speed_limit = SpeedLimit(self.config)
+        self.speed_lock = threading.Lock()
         params = yaml.safe_load(Path(self.runtime['params_file']).read_text())
         self.planner_allow_unknown = params['planner_server']['ros__parameters']['GridBased'].get('allow_unknown', True)
         self.hardware = True
@@ -819,6 +822,30 @@ class OutdoorExecutor(Executor):
                     update_count=progress.get('update_count', 0), update_reason=progress.get('update_reason'),
                     update_age_s=max(0., now-progress['updated_at']) if progress.get('updated_at') is not None else None)
 
+    def speed_limit_status(self):
+        return self.speed_limit.snapshot()
+
+    def _set_stairs_speed(self, speed):
+        if not self.runtime.get("gait_switching_enabled"):
+            raise ValueError("Stairs are unavailable on this deployment")
+        if not self.controller_parameters.service_is_ready():
+            raise ValueError("Controller parameter service is unavailable")
+        request = SetParametersAtomically.Request()
+        request.parameters = [Parameter("StairsFollowPath.desired_linear_vel", value=speed).to_parameter_msg()]
+        # Called from the HTTP thread, never hold the ROS command lock while waiting.
+        future = self.controller_parameters.call_async(request)
+        done = threading.Event()
+        future.add_done_callback(lambda _: done.set())
+        if not done.wait(2.):
+            raise ValueError("Controller speed update unconfirmed; retry the explicit setting")
+        result = future.result().result
+        if not result.successful:
+            raise ValueError(result.reason or "Stair controller rejected speed")
+
+    def set_speed_limit(self, payload, adjust=False):
+        with self.speed_lock:
+            return self.speed_limit.update(payload, adjust, self._set_stairs_speed)
+
     def status(self, include_task=True):
         now = time.monotonic()
         c = self.config
@@ -904,6 +931,8 @@ class OutdoorExecutor(Executor):
             "navigation_progress": self.navigation_progress(now, owned, pose, health),
             "command_topic": self.runtime["velocity_output_topic"],
             "not_ready_reasons": [k for k, v in health.items() if not v],
+            "speed_limits": self.speed_limit_status(),
+            "max_speed_mps": self.speed_limit.values["stairs" if self.controller_id() == "StairsFollowPath" else "flat"],
             "measured_velocity": list(self.velocity)
             if all(math.isfinite(v) for v in self.velocity)
             else None,

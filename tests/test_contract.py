@@ -24,8 +24,13 @@ def test_safe_configuration_and_no_manufacturer_odom():
         validate(cfg(topic_remap={"odom": "/ODOM"}))
     with pytest.raises(ValueError):
         validate(cfg(policy={"max_speed_mps": float("nan")}))
+    assert validate(cfg(policy={"max_speed_mps": 1.0}))["policy"]["max_speed_mps"] == 1.0
     with pytest.raises(ValueError):
-        validate(cfg(policy={"max_speed_mps": 0.5}))
+        validate(cfg(policy={"max_speed_mps": 1.01}))
+    for policy in ({"flat_speed_mps": .5}, {"stairs_speed_mps": .5},
+                   {"flat_lookahead_min_m": 21}, {"flat_cut_tolerance_m": -1}):
+        with pytest.raises(ValueError):
+            validate(cfg(policy=policy))
 
 
 def node():

@@ -30,7 +30,7 @@ from unique_identifier_msgs.msg import UUID
 from .http import ApiError, serve
 from .core.guidance import RouteGuidance, arrived_at_checkpoint, leg_goal_tolerance
 from .core.ranger_planning import plan_segments
-from .core.rolling_goal import candidates as rolling_candidates, stops_before_guide
+from .core.rolling_goal import candidates as rolling_candidates, path_within_window, stops_before_guide
 from .core.tasks import TaskStore, TERMINAL, ProgressBudget
 from rclpy.parameter import Parameter
 from rcl_interfaces.srv import SetParametersAtomically
@@ -389,18 +389,27 @@ class Executor(Node):
             < (self.config["command_timeout_s"] if self.hardware else 0.5)
         )
         command = override if override is not None else self.raw_command
-        # A Nav2/velocity-smoother command below this dead-band is dropped,
-        # rather than lifted by the watchdog.  Corner alignment uses its own
-        # override and must not be filtered here.
+        # Suppress small steering corrections while translating, not the slow
+        # in-place turns needed after a stair exit. Corner alignment also has
+        # its own override and must not be filtered here.
         if override is None:
             deadband = self.config.get("nav2_angular_deadband_rps", 0.0)
-            if deadband > 0.0 and abs(command.angular.z) < deadband:
+            if (deadband > 0.0 and abs(command.linear.x) >= 0.05
+                    and abs(command.angular.z) < deadband):
                 filtered = Twist()
                 filtered.linear.x, filtered.linear.y, filtered.linear.z = (
                     command.linear.x, command.linear.y, command.linear.z)
                 filtered.angular.x, filtered.angular.y = (
                     command.angular.x, command.angular.y)
                 command = filtered
+        if safe and hasattr(self, "speed_limit"):
+            terrain = "stairs" if self.controller_id() == "StairsFollowPath" else "flat"
+            limit = self.speed_limit.values[terrain]
+            if command.linear.x > limit and math.isfinite(command.linear.x):
+                capped = Twist()
+                capped.linear.x = limit
+                capped.angular.z = command.angular.z
+                command = capped
         self.command_pub.publish(command if safe else Twist())
 
     def path_obstruction(self, points, position):
@@ -682,15 +691,19 @@ class Executor(Node):
 
         index = window[0]
         reference = guidance.points[index]
-        corner = bisect_left(guidance.points.indices, index)
-        previous = guidance.points.corners[max(0, corner-1)]
         required = index in guidance.checkpoints or index == len(guidance.points)-1
+        if required:
+            corner = bisect_left(guidance.points.indices, index)
+            previous = guidance.points.corners[max(0, corner-1)]
+        else:
+            previous = guidance.points[max(0, index-1)]
         now_s = self.get_clock().now().nanoseconds / 1e9
         grid = self.global_map
         choices = rolling_candidates(grid, position, reference, previous,
             self.config.get('footprint_radius_m', .6), now_s,
             allow_unknown=getattr(self, 'planner_allow_unknown', True), required=required)
         self.planner_failure = f"No reachable goal inside the costmap for guide {index}"
+        boundary = min((i for i in guidance.checkpoints if i > index), default=len(guidance.points)-1)
         for point, temporary in choices:
             heading = math.atan2(reference['y']-previous['y'], reference['x']-previous['x'])
             path, status = await plan_leg(position, point, heading, temporary)
@@ -703,30 +716,37 @@ class Executor(Node):
                 end = leg[-1].pose.position
                 usable = (math.hypot(end.x-point['x'], end.y-point['y']) <= allowance
                     and stops_before_guide(leg, previous, reference,
-                        guidance.checkpoint_tolerance if index in guidance.checkpoints else .6))
+                        guidance.checkpoint_tolerance if index in guidance.checkpoints else .6,
+                        None if required else 2.5))
+                if usable and not required and (guidance.points.remaining_length(index)
+                        - guidance.points.remaining_length(boundary) <= 2.5):
+                    usable = stops_before_guide(leg, guidance.points[boundary-1],
+                                                guidance.points[boundary], 0.)
                 if not guidance.final_leg or temporary:
                     minimum = .05 if index in guidance.checkpoints else min(
                         self.config.get('controller_goal_tolerance_m', .5),
                         math.hypot(point['x']-position['x'], point['y']-position['y'])/2)
                     usable = usable and math.hypot(end.x-position['x'], end.y-position['y']) > minimum
-            # A rolling origin may move while the action runs; never ship a path
-            # planned against a stale snapshot or an endpoint now outside it.
+            # A rolling window moving under a valid map-frame path is normal;
+            # reject only stale snapshots, geometry changes or points now outside.
             live = self.global_map
             if usable:
                 stamp = live.header.stamp
                 age = self.get_clock().now().nanoseconds/1e9-(stamp.sec+stamp.nanosec/1e9)
                 before, after = grid.info, live.info
-                same_window = (before.width == after.width and before.height == after.height
-                    and before.resolution == after.resolution and before.origin == after.origin)
+                same_shape = (before.width == after.width and before.height == after.height
+                    and before.resolution == after.resolution)
                 snapshot_stamp = grid.header.stamp
                 snapshot_age = self.get_clock().now().nanoseconds/1e9-(snapshot_stamp.sec+snapshot_stamp.nanosec/1e9)
-                if not (-.1 <= age < 3. and -.1 <= snapshot_age < 3. and same_window):
+                if not (-.1 <= age < 3. and -.1 <= snapshot_age < 3. and same_shape
+                        and path_within_window(leg, live)):
                     self.planner_failure = "Costmap window changed while planning"
                     return None
             if not usable:
                 self.planner_failure = f"No advancing path to guide {index}; planner status {status}"
                 continue
-            if not temporary and index not in guidance.checkpoints and not guidance.final_leg:
+            if (not temporary and index == guidance.index
+                    and index not in guidance.checkpoints and not guidance.final_leg):
                 guidance.adjusted[index] = {'x':end.x, 'y':end.y}
             for a, b in zip(leg, leg[1:]):
                 heading = math.atan2(b.pose.position.y-a.pose.position.y,
@@ -769,7 +789,10 @@ class Executor(Node):
                 checkpoint_tolerance=self.config.get('gait_boundary_tolerance_m',.25),
                 turn_degrees=self.config.get('corner_turn_degrees',55.),
                 turn_support_m=self.config.get('corner_support_m',.8),
-                segmented=self.runtime.get('ranger_segments', False) and not state.get('intervals'))
+                segmented=self.runtime.get('ranger_segments', False) and not state.get('intervals'),
+                lookahead_min_m=self.config['flat_lookahead_min_m'],
+                lookahead_max_m=self.config['flat_lookahead_max_m'],
+                cut_tolerance_m=self.config['flat_cut_tolerance_m'])
             self.turn_guidance = guidance
             self.handled_route_revision = 0
             self.tasks.update(task_id, state="planning")
@@ -809,7 +832,8 @@ class Executor(Node):
                 schedule = getattr(self, 'gait_schedule', None)
                 if schedule is not None:
                     guidance.sync_route(schedule.route)
-                guidance.window(position, sparse=self.controller_id() != 'StairsFollowPath')
+                controller_id = self.controller_id()
+                window = guidance.window(position, sparse=controller_id != 'StairsFollowPath')
                 turn = guidance.pending_turn()
                 if (turn is not None and guidance.index == turn
                         and (math.dist((position['x'],position['y']),
@@ -835,7 +859,6 @@ class Executor(Node):
                                             controller_patience_s=policy.get('controller_patience_s',20.))
                     self.tasks.update(task_id, state="planning", reason=None)
                     continue
-                controller_id = self.controller_id()
                 if controller_used is not None and controller_id != controller_used:
                     self.stopping = True
                     if not await self.release_controller(follow_requests, follow_results):
@@ -844,7 +867,6 @@ class Executor(Node):
                 controller_used = controller_id
                 now = self.get_clock().now().nanoseconds / 1e9
                 budget.moved(position["x"], position["y"], now)
-                window = guidance.window(position, sparse=self.controller_id() != 'StairsFollowPath')
                 leg_tolerance = leg_goal_tolerance(
                     bool(window) and window[-1] in guidance.checkpoints,
                     getattr(self, "effective_goal_tolerance", self.config["controller_goal_tolerance_m"]),

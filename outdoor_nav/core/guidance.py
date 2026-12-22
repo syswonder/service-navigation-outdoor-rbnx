@@ -253,7 +253,12 @@ class RouteGuidance:
     """Ordered shape guides with dense stations retained for stair tracking."""
 
     def __init__(self, reference, start, goal, checkpoints=(), checkpoint_tolerance=.25,
-                 turn_degrees=None, turn_support_m=.8, segmented=False):
+                 turn_degrees=None, turn_support_m=.8, segmented=False,
+                 lookahead_min_m=2., lookahead_max_m=20., cut_tolerance_m=.5):
+        self.lookahead_min_m = lookahead_min_m
+        self.lookahead_max_m = lookahead_max_m
+        self.cut_tolerance_m = cut_tolerance_m
+        self.flat_target = None
         points = []
         reference = insert_checkpoints(reference, checkpoints)
         self.checkpoint_tolerance = checkpoint_tolerance
@@ -357,11 +362,12 @@ class RouteGuidance:
         return next((i for i in self.turns if i not in self.completed_turns), None)
 
     def complete_turn(self, index):
+        self.flat_target = None
         self.completed_turns.add(index)
         self.index = max(self.index, index+1)
 
     def next_waypoint(self, position):
-        index = self.index
+        index = self.flat_target if self.flat_target is not None else self.index
         # At a turning checkpoint, show the outgoing waypoint while aligning.
         if (index in self.turns and index not in self.completed_turns
                 and distance(position, self.points[index]) <= self.checkpoint_tolerance):
@@ -387,20 +393,42 @@ class RouteGuidance:
     def target(self, index):
         return self.adjusted.get(index, self.points[index])
 
-    def window(self, position, sparse=False):
-        """Advance in route order; return one shape guide or a six-metre window.
-
-        Crossing a station's end-plane permits a detour up to 1.5 m away.
-        Neither mode searches a spatially adjacent, later road segment.
-        """
-        sparse = sparse and not self.segmented
-        if sparse:
-            self.index = self.points.indices[bisect_left(self.points.indices, self.index)]
-        while not self.final_leg:
-            if sparse:
-                self.index = self.points.indices[bisect_left(self.points.indices, self.index)]
-                if self.final_leg:
+    def lookahead_index(self, position):
+        """Measure chord error on the ordered route, independent of avoidance offset."""
+        if self.final_leg or self.index in self.checkpoints:
+            return self.index
+        stop = min((i for i in self.checkpoints if i > self.index), default=len(self.points)-1)
+        # Progress can lead the projection by the ordinary arrival tolerance.
+        # Project only on the current leg, not a nearby return leg of a U-turn.
+        end = bisect_left(self.points.indices, self.index)
+        a, b = self.points.corners[end-1:end+1]
+        start = projection(position, [a, b])["point"]
+        previous = start
+        ahead = 0.
+        bends = []
+        target = self.index
+        for i in range(self.index, stop+1):
+            point = self.points[i]
+            ahead += distance(previous, point)
+            if ahead > self.lookahead_max_m + 1e-6:
+                break
+            # The maximum distance to a chord occurs at a polyline vertex.
+            if any(projection(v, [start, point])["distance_m"] > self.cut_tolerance_m
+                   for v in bends):
+                if ahead >= self.lookahead_min_m:
+                    if ahead - distance(previous, point) < self.lookahead_min_m:
+                        target = i
                     break
+            target = i
+            if i in self.bends:
+                bends.append(point)
+            previous = point
+        return target
+
+    def window(self, position, sparse=False):
+        """One adaptive flat goal, or the dense stair/segmented window."""
+        sparse = sparse and not self.segmented
+        while not self.final_leg:
             if self.index in self.turns and self.index not in self.completed_turns:
                 break
             if self.index in self.skipped:
@@ -430,8 +458,9 @@ class RouteGuidance:
             if distance(position, b) > 0.6 and not (crossed and lateral <= 1.5) and not turned:
                 break
             self.index += 1
+        self.flat_target = self.lookahead_index(position) if sparse else None
         if sparse:
-            return (self.index,)
+            return (self.flat_target,)
         end, ahead = self.index, distance(position, self.target(self.index))
         # Bound per-replan action calls even for extremely tightly spaced bends.
         while end not in self.checkpoints and end + 1 < len(self.points) and end - self.index < 11:

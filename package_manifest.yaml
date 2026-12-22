@@ -27,3 +27,9 @@ capabilities:
     transport: grpc
   - name: robonix/service/navigation_outdoor/calibrate_heading
     transport: grpc
+  - name: robonix/service/navigation_outdoor/get_speed_limit
+    transport: [grpc, mcp]
+  - name: robonix/service/navigation_outdoor/set_speed_limit
+    transport: [grpc, mcp]
+  - name: robonix/service/navigation_outdoor/adjust_speed
+    transport: [grpc, mcp]

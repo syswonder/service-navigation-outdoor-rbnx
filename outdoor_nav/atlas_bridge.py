@@ -4,6 +4,7 @@ import json
 import os
 import re
 from robonix_api import ATLAS, Service, Ok, Err, Deferred
+import outdoor_execution_pb2
 from outdoor_execution_mcp import (
     FollowReference_Request,
     FollowReference_Response,
@@ -14,6 +15,12 @@ from outdoor_execution_mcp import (
     Cancel_Response,
     Stop_Request,
     Stop_Response,
+    AdjustOutdoorSpeed_Request,
+    AdjustOutdoorSpeed_Response,
+    GetOutdoorSpeedLimit_Request,
+    GetOutdoorSpeedLimit_Response,
+    SetOutdoorSpeedLimit_Request,
+    SetOutdoorSpeedLimit_Response,
 )
 from .configuration import validate
 from .manager import RuntimeManager
@@ -279,6 +286,38 @@ def calibrate_heading(req):
         return CalibrateHeading_Response(ok=True, result_json=json.dumps(result, allow_nan=False))
     except Exception as exc:
         return CalibrateHeading_Response(ok=False, detail=str(exc))
+
+
+def speed_reply(response, path, payload=None):
+    try:
+        return response(**manager.request(path, payload))
+    except Exception as exc:
+        return response(ok=False, detail=str(exc))
+
+
+def get_speed_limit(req: GetOutdoorSpeedLimit_Request) -> GetOutdoorSpeedLimit_Response:
+    """Read both flat and stairs speed limits in m/s, shared bounds and step. No motion."""
+    return speed_reply(GetOutdoorSpeedLimit_Response, "/api/speed-limit")
+
+
+def set_speed_limit(req: SetOutdoorSpeedLimit_Request) -> SetOutdoorSpeedLimit_Response:
+    """Set speed_mps for one explicitly requested terrain: flat (平地) or stairs (楼梯). If unspecified ASK the user which terrain, do not call or guess. Session only. No motion."""
+    return speed_reply(SetOutdoorSpeedLimit_Response, "/api/speed-limit", dict(terrain=req.terrain, speed_mps=req.speed_mps))
+
+
+def adjust_speed(req: AdjustOutdoorSpeed_Request) -> AdjustOutdoorSpeed_Response:
+    """Adjust one explicit terrain: flat or stairs. If unspecified ask which one first. direction: faster, slower or normal. No motion."""
+    return speed_reply(AdjustOutdoorSpeed_Response, "/api/speed-limit/adjust", dict(terrain=req.terrain, direction=req.direction))
+
+
+for name, handler, response in (
+    ("get_speed_limit", get_speed_limit, outdoor_execution_pb2.GetOutdoorSpeedLimit_Response),
+    ("set_speed_limit", set_speed_limit, outdoor_execution_pb2.SetOutdoorSpeedLimit_Response),
+    ("adjust_speed", adjust_speed, outdoor_execution_pb2.AdjustOutdoorSpeed_Response),
+):
+    contract = "robonix/service/navigation_outdoor/" + name
+    service.mcp(contract)(handler)
+    service.grpc(contract)(grpc_handler(handler, response))
 
 
 if __name__ == "__main__":

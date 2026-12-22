@@ -114,9 +114,9 @@ def planner_harness():
     def goal():
         return S(goal=pose(), start=pose())
     from bisect import bisect_left
-    from outdoor_nav.core.rolling_goal import candidates, stops_before_guide
+    from outdoor_nav.core.rolling_goal import candidates, path_within_window, stops_before_guide
     from outdoor_nav.core.ranger_planning import plan_segments
-    scope = dict(plan_segments=plan_segments, bisect_left=bisect_left, rolling_candidates=candidates, stops_before_guide=stops_before_guide, Path=lambda:S(header=S(), poses=[]), validate_point=validate_point,
+    scope = dict(plan_segments=plan_segments, bisect_left=bisect_left, rolling_candidates=candidates, stops_before_guide=stops_before_guide, path_within_window=path_within_window, Path=lambda:S(header=S(), poses=[]), validate_point=validate_point,
                  free_via_point=free_via_point, observed_obstacle=observed_obstacle,
                  ComputePathToPose=S(Goal=goal), GoalStatus=S(STATUS_SUCCEEDED=4),
                  healthy_scan=healthy_scan, math=math)

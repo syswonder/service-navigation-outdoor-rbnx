@@ -19,6 +19,11 @@ DEFAULTS = {
     "float_arrival_m": 1.0,
     "max_speed_mps": 0.4,
     "max_angular_speed_rps": 0.4,
+    "flat_speed_mps": 0.4,
+    "stairs_speed_mps": 0.15,
+    "flat_lookahead_min_m": 2.0,
+    "flat_lookahead_max_m": 20.0,
+    "flat_cut_tolerance_m": 0.5,
     "min_angular_speed_rps": 0.0,
     "nav2_angular_deadband_rps": 0.0,
     "footprint_radius_m": 0.6,
@@ -94,6 +99,9 @@ def validate(config, base=None):
     controller = params["controller_server"]["ros__parameters"]
     ranger = controller.get("FollowPath", {}).get("plugin") == "outdoor_dwb_critics::DelayAwareDWBController"
     policy = {**DEFAULTS, **config.get("policy", {})}
+    for key in ("flat_speed_mps", "stairs_speed_mps"):
+        if key not in config.get("policy", {}) and type(policy["max_speed_mps"]) in (float, int):
+            policy[key] = min(policy[key], policy["max_speed_mps"])
     if ranger and "min_angular_speed_rps" not in config.get("policy", {}):
         # Dec 18 Ranger runtime: floor nonzero output, never raise DWB's sampling minimum.
         policy["min_angular_speed_rps"] = .01
@@ -138,8 +146,12 @@ def validate(config, base=None):
     if not (
         0 < policy['corner_turn_degrees'] < 180
         and 0 < policy['align_yaw_tolerance_rad'] < math.pi
-        and 0 < policy["max_speed_mps"] <= 0.4
+        and 0 < policy["max_speed_mps"] <= 1.0
         and 0 < policy["max_angular_speed_rps"] <= 0.4
+        and 0 < policy["flat_speed_mps"] <= policy["max_speed_mps"]
+        and 0 < policy["stairs_speed_mps"] <= policy["max_speed_mps"]
+        and 0 < policy["flat_lookahead_min_m"] <= policy["flat_lookahead_max_m"] <= 100
+        and 0 < policy["flat_cut_tolerance_m"] <= policy["flat_lookahead_max_m"]
         and 0 <= policy["min_angular_speed_rps"] < policy["max_angular_speed_rps"]
         and 0 <= policy["nav2_angular_deadband_rps"] < policy["max_angular_speed_rps"]
         and policy["cloud_min_height_m"] < policy["cloud_max_height_m"]
