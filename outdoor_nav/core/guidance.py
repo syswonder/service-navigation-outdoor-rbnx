@@ -415,10 +415,8 @@ class RouteGuidance:
             # The maximum distance to a chord occurs at a polyline vertex.
             if any(projection(v, [start, point])["distance_m"] > self.cut_tolerance_m
                    for v in bends):
-                if ahead >= self.lookahead_min_m:
-                    if ahead - distance(previous, point) < self.lookahead_min_m:
-                        target = i
-                    break
+                # Cutting error wins over the minimum lookahead preference.
+                break
             target = i
             if i in self.bends:
                 bends.append(point)
