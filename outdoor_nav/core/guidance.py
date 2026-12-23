@@ -369,15 +369,22 @@ class RouteGuidance:
         ahead = 0.
         bends = []
         target = self.index
+        minimum_reached = False
         for i in range(self.index, stop+1):
             point = self.points[i]
             ahead += distance(previous, point)
             if ahead > self.lookahead_max_m + 1e-6:
                 break
-            # The maximum distance to a chord occurs at a polyline vertex.
-            if any(projection(v, [start, point])["distance_m"] > self.cut_tolerance_m
-                   for v in bends):
-                # Cutting error wins over the minimum lookahead preference.
+            # A shorter minimum follows bends more closely; a longer one gives
+            # the planner more room to detour. Never extend past a gait boundary.
+            if not minimum_reached:
+                target = i
+                minimum_reached = ahead + 1e-6 >= self.lookahead_min_m
+            # Keep the first sample at the minimum even if its chord cuts the bend.
+            if minimum_reached and any(
+                projection(v, [start, point])["distance_m"] > self.cut_tolerance_m
+                for v in bends
+            ):
                 break
             target = i
             if i in self.bends:

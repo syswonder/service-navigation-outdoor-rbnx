@@ -268,18 +268,19 @@ def test_cut_budget_shortens_goal_on_s_curve_and_does_not_cancel_opposite_bends(
     assert 4 <= target(.25) < target(.5) < 8 < target(1.5)
 
 
-def test_minimum_lookahead_never_exceeds_the_cut_budget():
-    points = [p(0), p(1, 1.2), p(4, 0)]
-    for budget in (.1, .25):
-        g = RouteGuidance(points, points[0], points[-1],
-                          lookahead_min_m=2., cut_tolerance_m=budget)
-        index = g.window(points[0], sparse=True)[0]
-        target = g.points[index]
-        deviation = max(
-            projection(g.points[j], [g.points[0], target])["distance_m"]
-            for j in range(1, index)
-        )
-        assert deviation <= budget + 1e-9
+@pytest.mark.parametrize("minimum,expected_y", [(.5, .5), (2., 1.), (2.2, 1.5), (3., 2.)])
+def test_minimum_lookahead_precedes_cut_budget_on_right_angle(minimum, expected_y):
+    points = [p(0), p(1), p(1, 5)]
+    g = RouteGuidance(points, points[0], points[-1], lookahead_min_m=minimum,
+                      cut_tolerance_m=.5)
+    assert g.points[g.window(p(0), sparse=True)[0]] == p(1, expected_y)
+
+
+def test_short_boundary_caps_preview_even_when_cut_budget_already_exceeded():
+    points = [p(0), p(1), p(1, 1), p(1, 5)]
+    g = RouteGuidance(points, points[0], points[-1], checkpoints=[points[2]],
+                      lookahead_min_m=3., cut_tolerance_m=.1)
+    assert g.points[g.window(p(0), sparse=True)[0]] == points[2]
 
 
 def test_dynamic_goal_does_not_pass_stairs_on_obstacle_detour():
