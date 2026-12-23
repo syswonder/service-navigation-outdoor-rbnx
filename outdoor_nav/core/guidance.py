@@ -141,26 +141,6 @@ def gait_boundary_points(reference, intervals):
     return points
 
 
-def through_checkpoints(points, checkpoints, window, position, reach_m=3.0):
-    """Extend a controller path past a gait boundary it would otherwise stop on.
-
-    A leg that ends exactly on a boundary can be shorter than the robot's
-    turning circle. Pure pursuit then circles the boundary point instead of
-    crossing it: on the campus stairs the robot orbited the stair entry at the
-    0.4 rad/s limit until it drifted off the steps. The gait schedule switches
-    by measured station, so the controller path may run through the boundary.
-    """
-    indices = list(window)
-    if not indices or indices[-1] not in checkpoints:
-        return indices
-    while indices[-1] + 1 < len(points) and indices[-1] + 1 not in checkpoints:
-        indices.append(indices[-1] + 1)
-        point = points[indices[-1]]
-        if math.hypot(point["x"] - position["x"], point["y"] - position["y"]) >= reach_m:
-            break
-    return indices
-
-
 def arrived_at_checkpoint(position, previous, checkpoint, tolerance, lateral_m=0.5):
     """The boundary counts as reached when the robot is on it or already past it.
 
@@ -253,7 +233,7 @@ class RouteGuidance:
     """Ordered shape guides with dense stations retained for stair tracking."""
 
     def __init__(self, reference, start, goal, checkpoints=(), checkpoint_tolerance=.25,
-                 turn_degrees=None, turn_support_m=.8, segmented=False,
+                 segmented=False,
                  lookahead_min_m=2., lookahead_max_m=20., cut_tolerance_m=.5):
         self.lookahead_min_m = lookahead_min_m
         self.lookahead_max_m = lookahead_max_m
@@ -301,36 +281,13 @@ class RouteGuidance:
         self.adjusted = {}
         self.checkpoints = {index for index in self.points.indices
                             if any(distance(self.points[index], p) < 1e-6 for p in checkpoints)}
-        self.turns = {}
-        self.completed_turns = set()
-        if turn_degrees is not None:
-            for i in range(1, len(corners)-1):
-                corner = corners[i]
-                def support(step):
-                    previous, remaining, j = corner, turn_support_m, i+step
-                    while 0 <= j < len(corners):
-                        point = corners[j]
-                        length = distance(previous, point)
-                        if length >= remaining:
-                            ratio = remaining/length
-                            return {k:previous[k]+ratio*(point[k]-previous[k]) for k in ('x','y')}
-                        remaining -= length
-                        previous, j = point, j+step
-                    return previous
-                before, after = support(-1), support(1)
-                def heading(a,b):
-                    return math.atan2(b['y']-a['y'], b['x']-a['x'])
-                def difference(a,b):
-                    return abs(math.degrees(math.atan2(math.sin(a-b),math.cos(a-b))))
-                incoming, outgoing = heading(before,corner), heading(corner,after)
-                local_in, local_out = heading(corners[i-1],corner), heading(corner,corners[i+1])
-                # A continuous curve has small local turns even if its total bend is large.
-                if (difference(incoming,outgoing) >= turn_degrees
-                        and difference(local_in,local_out) >= turn_degrees
-                        and difference(incoming,local_in) <= 25
-                        and difference(outgoing,local_out) <= 25):
-                    self.turns[self.points.indices[i]] = outgoing
-        self.checkpoints.update(self.turns)
+        self.boundary_headings = {}
+        for i in sorted(self.checkpoints):
+            if i + 1 < len(self.points):
+                a, b = self.points[i], self.points[i+1]
+                self.boundary_headings[i] = math.atan2(b['y']-a['y'], b['x']-a['x'])
+        self.aligned = set()
+        self.aligning_boundary = None
 
     def sync_route(self, route):
         """Use the gait scheduler's location, including confirmed backwards relocation."""
@@ -344,32 +301,37 @@ class RouteGuidance:
         index = min(len(self.points)-1, low+int(fraction*(high-low))+1)
         relocated = route.revision != self.route_revision
         if relocated:
-            self.completed_turns = {i for i in self.turns
-                                    if self.source_stations[self.points.indices.index(i)] < station-self.checkpoint_tolerance}
+            self.aligning_boundary = None
+            self.aligned = {i for i in self.boundary_headings
+                            if self.source_stations[self.points.indices.index(i)] < station-self.checkpoint_tolerance}
             self.skipped.clear()
             self.adjusted.clear()
-        else:
-            # Rearm only after returning to the incoming leg, not on boundary jitter.
-            self.completed_turns = {i for i in self.completed_turns
-                                    if station >= self.source_stations[self.points.indices.index(i)]-.8}
         self.route_revision = route.revision
         self.matched_station = station
-        turn = self.pending_turn()
         if relocated:
-            self.index = min(index, turn) if turn is not None else index
+            boundary = self.pending_boundary()
+            self.index = min(index, boundary) if boundary is not None else index
 
-    def pending_turn(self):
-        return next((i for i in self.turns if i not in self.completed_turns), None)
+    def pending_boundary(self):
+        return next((i for i in self.boundary_headings if i not in self.aligned), None)
 
-    def complete_turn(self, index):
+    def begin_alignment(self, index):
+        if index != self.pending_boundary():
+            raise ValueError("Out-of-order gait alignment")
+        self.aligning_boundary = index
+
+    def complete_boundary(self, index):
+        if index != self.pending_boundary():
+            raise ValueError("Out-of-order gait alignment")
         self.flat_target = None
-        self.completed_turns.add(index)
+        self.aligning_boundary = None
+        self.aligned.add(index)
         self.index = max(self.index, index+1)
 
     def next_waypoint(self, position):
         index = self.flat_target if self.flat_target is not None else self.index
-        # At a turning checkpoint, show the outgoing waypoint while aligning.
-        if (index in self.turns and index not in self.completed_turns
+        # At a gait boundary, show the outgoing waypoint while aligning.
+        if (index in self.boundary_headings and index not in self.aligned
                 and distance(position, self.points[index]) <= self.checkpoint_tolerance):
             index += 1
         target = self.target(index)
@@ -427,23 +389,9 @@ class RouteGuidance:
         """One adaptive flat goal, or the dense stair/segmented window."""
         sparse = sparse and not self.segmented
         while not self.final_leg:
-            if self.index in self.turns and self.index not in self.completed_turns:
+            if self.index in self.checkpoints and self.index not in self.aligned:
                 break
-            if self.index in self.skipped:
-                self.index += 1
-                continue
-            if self.index in self.checkpoints:
-                if self.matched_station is not None and self.index not in self.turns:
-                    station = self.source_stations[self.points.indices.index(self.index)]
-                    if self.matched_station < station:
-                        break
-                    self.index += 1
-                    continue
-                if not arrived_at_checkpoint(
-                    position, self.target(self.index - 1), self.points[self.index],
-                    self.checkpoint_tolerance,
-                ):
-                    break
+            if self.index in self.skipped or self.index in self.aligned:
                 self.index += 1
                 continue
             a, b = self.target(self.index - 1), self.target(self.index)

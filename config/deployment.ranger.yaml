@@ -59,8 +59,6 @@ service:
         cloud_height_ramp_m: 8.0
         cloud_max_height_m: 0.7
         planner_tolerance_m: 0.2
-        corner_turn_degrees: 55.0
-        corner_support_m: 0.8
       record:
         enabled: true
         state_hz: 10.0

@@ -121,44 +121,27 @@ class RouteStation:
 
 
 class GaitSchedule:
-    def __init__(self, reference, intervals, checkpoint_tolerance=.25, **tracking):
-        self.turn_tolerance = checkpoint_tolerance
+    def __init__(self, reference, intervals, **tracking):
         self.intervals = validate_intervals(reference, intervals)
         self.route = RouteStation(reference, gait_boundary_points(reference, self.intervals), **tracking)
-        self.stairs = []
-        total = route_length(reference)
+        self.gaits = []
         for interval in self.intervals:
-            if interval["gait"] != "stairs":
-                continue
-            # Enter stairs 1 m early, but leave stairs exactly at the recorded
-            # boundary: staying in the stairs gait past the last step leaves the
-            # chassis too sluggish to turn onto the following flat leg.
-            a, b = max(0., interval["start_m"] - 1.), min(total, interval["end_m"])
-            if self.stairs and a <= self.stairs[-1][1]:
-                self.stairs[-1][1] = max(b, self.stairs[-1][1])
-            else:
-                self.stairs.append([a, b])
+            if not self.gaits or self.gaits[-1] != interval['gait']:
+                self.gaits.append(interval['gait'])
         self.target = None
         self.last_sent, self.attempts = -math.inf, 0
         self.switch_started = None
         self.prepare_started = None
         self.failed = False
-        # Planned flat-ground turns can defer the next stairs interval.
-        self.rotation_hold = False
-        self.rotation_since = None
 
     def desired(self, station):
-        if any(a <= station < b or (station == b == self.route.offsets[-1])
-               for a, b in self.stairs):
-            return STAIRS
-        for item in self.intervals:
-            if item["gait"] == "stairs":
-                continue
-            if item["start_m"] <= station <= item["end_m"]:
-                return FLAT if item["gait"] == "flat" else None
+        for item in reversed(self.intervals):
+            if item['start_m'] <= station <= item['end_m']:
+                return item['gait'] if item['gait'] in (FLAT, STAIRS) else None
         return None
 
-    def tick(self, position, now, actual, feedback_age_s, eligible, stopped=False, timeout_s=5., prepare_timeout_s=15., rotating=False, flat_turn_station=None, hold_flat=False, motion_ready=True):
+    def tick(self, position, now, actual, feedback_age_s, eligible, stopped=False,
+             timeout_s=5., prepare_timeout_s=15., guidance=None, motion_ready=True):
         station = self.route.update(position, now)
         if not self.route.ready:
             self.switch_started = self.prepare_started = None
@@ -167,32 +150,19 @@ class GaitSchedule:
                              route_progress_m=station, reason='route_position_unconfirmed',
                              failed=False, motion_allowed=False, local_avoidance_enabled=self.target != STAIRS,
                              rotation_hold=False)
-        desired = self.desired(station)
-        # The chassis turns in place in the stairs gait as well (field check
-        # with the remote), so a rotation command must not trade the gait. The
-        # old override flipped stairs<->flat every few seconds while climbing
-        # and the robot never got up a step.
-        self.rotation_hold = False
-        target = desired
-        # Do not enter stairs early while an approaching flat-ground corner is pending.
-        if flat_turn_station is not None:
-            for before, after in zip(self.intervals,self.intervals[1:]):
-                boundary = after['start_m']
-                if (before['gait'] == 'flat' and after['gait'] == 'stairs'
-                        and boundary-1. <= flat_turn_station <= boundary+self.turn_tolerance
-                        and boundary-1. <= station <= flat_turn_station+0.6):
+        target = self.desired(station)
+        # Follow committed boundaries, not projection jitter. Only a confirmed
+        # stop opens alignment: leave stairs first, enter stairs afterwards.
+        if guidance is not None:
+            if guidance.route_revision != self.route.revision:
+                guidance.sync_route(self.route)
+            if target is not None:
+                leg = len(guidance.aligned)
+                target = self.gaits[leg] if leg < len(self.gaits) else None
+                if target not in (FLAT, STAIRS):
+                    target = None
+                elif guidance.aligning_boundary is not None:
                     target = FLAT
-                    break
-        # While a corner alignment is pending at the current station, keep the
-        # flat gait — but only at a stairs entry, never mid-flight: forcing
-        # flat while the robot still stands on the steps tilts the lidar into
-        # the ground and blocks the path ahead.
-        if hold_flat and target == STAIRS:
-            for start, end in self.stairs:
-                if start <= station < end:
-                    if station <= start + 0.6:
-                        target = FLAT
-                    break
         if target != self.target:
             self.target, self.last_sent, self.attempts = target, -math.inf, 0
             self.switch_started = self.prepare_started = None
@@ -227,5 +197,5 @@ class GaitSchedule:
             "route_progress_m": station, "reason": reason,
             "failed": self.failed, "motion_allowed": confirmed and not self.failed,
             "local_avoidance_enabled": target != STAIRS,
-            "rotation_hold": self.rotation_hold,
+            "rotation_hold": False,
         }

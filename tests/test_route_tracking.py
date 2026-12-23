@@ -10,18 +10,18 @@ from outdoor_nav.core.straighten import straighten
 def p(x,y): return dict(x=x,y=y)
 
 
-def test_relocation_needs_separate_fresh_fixes_and_rearms_corner():
+def test_relocation_needs_separate_fresh_fixes_and_rearms_boundary():
     path = [p(0,0),p(10,0),p(10,10)]
     intervals = [dict(start_m=0,end_m=10,gait='flat'),
                  dict(start_m=10,end_m=20,gait='stairs')]
-    g = RouteGuidance(path,path[0],path[-1],turn_degrees=55)
+    g = RouteGuidance(path,path[0],path[-1],checkpoints=[path[1]])
     schedule = GaitSchedule(path,intervals,max_speed=.4)
     def tick(x,y,t,actual=STAIRS,stamp=None):
         return schedule.tick(dict(x=x,y=y,stamp_s=t if stamp is None else stamp), t,
                              actual,0,True,stopped=True)
     assert tick(10,6,1)[1]['motion_allowed']
     g.sync_route(schedule.route)
-    assert g.pending_turn() is None
+    assert g.pending_boundary() is None
     # A single bad fix never commands a gait; its repeat is not a confirmation.
     assert tick(3,0,2)[0] is None and not schedule.route.ready
     assert tick(3,0,4,stamp=2)[0] is None and not schedule.route.ready
@@ -30,7 +30,7 @@ def test_relocation_needs_separate_fresh_fixes_and_rearms_corner():
     assert tick(3,0,7.1)[0] == FLAT and schedule.route.revision == 1
     assert not tick(3,0,7.2)[1]['motion_allowed']
     g.sync_route(schedule.route)
-    assert g.pending_turn() is not None and g.index < g.pending_turn()
+    assert g.pending_boundary() is not None and g.index < g.pending_boundary()
     assert tick(3,0,7.3,FLAT)[1]['motion_allowed']
 
 

@@ -64,7 +64,7 @@ def test_live_navigation_distinguishes_blocked_stale_stairs_and_idle():
     route = [{'x': 0., 'y': 0.}, {'x': 4., 'y': 0.}]
     guidance = RouteGuidance(route, route[0], route[-1])
     hit = {'x': 2., 'y': 0., 'ahead_m': 2., 'cost': 100}
-    node = S(turn_guidance=guidance,
+    node = S(route_guidance=guidance,
              execution_progress=dict(path=route, waiting_since=5., updated_at=4.,
                                      update_count=2, update_reason='obstacle'),
              stairs_active=lambda: False, path_obstruction=lambda *args: hit)

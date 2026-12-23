@@ -43,7 +43,7 @@ Ranger 默认使用 200 × 200 米、分辨率 0.1 米的滚动地图。部署�
 ## 路线执行
 
 - 平地示例使用 NavFn 局部规划、DWB 计算速度。示例的 10 Hz 是控制循环频率。跟踪过程中执行器可每秒重新规划，无有效路径或引导点变化时可以提前规划。新旧路径基本一致时可继续使用控制器当前路径。
-- 平地从沿路投影开始逐步延长候选弦线。`flat_lookahead_min_m` 与 `flat_lookahead_max_m` 默认 2～20 米，原路到弦线的最大偏差超过 `flat_cut_tolerance_m`（默认 0.5 米）时停止延长。对准转角、步态切换点和终点优先于最小前视距离。
+- 平地从沿路投影开始逐步延长候选弦线。`flat_lookahead_min_m` 与 `flat_lookahead_max_m` 默认 2～20 米，原路到弦线的最大偏差超过 `flat_cut_tolerance_m`（默认 0.5 米）时停止延长。只有步态切换点和终点不可跳过。每个切换点先停稳，只在确认平地步态后对准下一段。进楼梯先对准并停稳再切楼梯；出楼梯先切平地再对准并停稳。
 - 弦线只选目标。图外目标用图内连通候选，实际绕行交给 NavFn，无路不沿弦线行驶。滚动图原点可以移动，但规划前后地图必须新鲜，路径必须留在实时窗口内。
 - `flat_speed_mps` 与 `stairs_speed_mps` 是两个独立的会话初值，共用 `max_speed_mps`。通过 MCP 或 gRPC 调用 `get_speed_limit`、`set_speed_limit(terrain, speed_mps)`、`adjust_speed(terrain, direction)`。修改必须指定平地 `flat` 或楼梯 `stairs`，重启恢复初值。
 - 任务携带地图 ID、版本和原点时，路线与这组地图身份绑定。Scene 下发前会向 Mapping 核对地图身份。`base_link` 路线支持经标定的天线偏移，历史天线路线沿用零偏移兼容检查。

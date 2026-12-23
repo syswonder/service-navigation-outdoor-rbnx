@@ -43,8 +43,6 @@ DEFAULTS = {
     "stopped_angular_rps": 0.06,
     "stop_hold_s": 1.0,
     "gait_boundary_tolerance_m": .25,
-    "corner_turn_degrees": 55.0,
-    "corner_support_m": .8,
     "align_yaw_tolerance_rad": math.radians(10),
     "gait_switch_timeout_s": 5.0,
     "gait_prepare_timeout_s": 15.0,
@@ -131,8 +129,6 @@ def validate(config, base=None):
         "float_arrival_m",
         "stop_hold_s",
         "gait_boundary_tolerance_m",
-        "corner_turn_degrees",
-        "corner_support_m",
         "align_yaw_tolerance_rad",
         "gait_switch_timeout_s",
         "gait_prepare_timeout_s",
@@ -144,8 +140,7 @@ def validate(config, base=None):
         if policy[key] <= 0:
             raise ValueError(key + " must be positive")
     if not (
-        0 < policy['corner_turn_degrees'] < 180
-        and 0 < policy['align_yaw_tolerance_rad'] < math.pi
+        0 < policy['align_yaw_tolerance_rad'] < math.pi
         and 0 < policy["max_speed_mps"] <= 1.0
         and 0 < policy["max_angular_speed_rps"] <= 0.4
         and 0 < policy["flat_speed_mps"] <= policy["max_speed_mps"]
