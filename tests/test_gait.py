@@ -16,28 +16,28 @@ INTERVALS = [
 ORIGIN = {"latitude":30., "longitude":120.}
 
 
-def tick(schedule, station, now=0., actual=FLAT, age=0., eligible=True, stopped=True, rotating=False):
-    return schedule.tick({"x":station, "y":0.}, now, actual, age, eligible, stopped=stopped, rotating=rotating)
+def tick(schedule, station, now=0., actual=FLAT, age=0., eligible=True, stopped=True):
+    return schedule.tick({"x":station, "y":0.}, now, actual, age, eligible, stopped=stopped)
 
 
 def test_rotation_keeps_the_stairs_gait():
     """The chassis turns in the stairs gait; a rotation must not trade it."""
     schedule = GaitSchedule(REFERENCE, INTERVALS)
-    assert tick(schedule, 4., 0.)[0] == STAIRS
-    state = tick(schedule, 4., 2., STAIRS)[1]
+    assert tick(schedule, 5., 0.)[0] == STAIRS
+    state = tick(schedule, 5., 2., STAIRS)[1]
     assert state["confirmed"] and state["motion_allowed"]
-    command, state = tick(schedule, 6., 3., STAIRS, rotating=True)
+    command, state = tick(schedule, 6., 3., STAIRS)
     assert state["target_gait"] == STAIRS and not state["rotation_hold"]
     assert state["motion_allowed"] or command is not None
     for index in range(4):
-        state = tick(schedule, 6., 3. + index, STAIRS, rotating=True)[1]
+        state = tick(schedule, 6., 3. + index, STAIRS)[1]
         assert state["target_gait"] == STAIRS and state["confirmed"]
 
 
 def test_one_meter_before_and_exact_boundary():
     schedule = GaitSchedule(REFERENCE, INTERVALS)
     assert tick(schedule, 3.99)[1]["target_gait"] == FLAT
-    assert tick(schedule, 4.)[0] == STAIRS
+    assert tick(schedule, 4.)[0] is None
     tick(schedule, 5., .5, STAIRS)
     assert tick(schedule, 9.5, 1., STAIRS)[1]["confirmed"]
     assert tick(schedule, 10., 2., STAIRS)[0] == FLAT
@@ -71,14 +71,14 @@ def test_unsafe_state_does_not_publish_and_unknown_is_not_guessed():
 
 def test_reverse_route_and_start_inside_stairs():
     reverse = GaitSchedule(list(reversed(REFERENCE)), INTERVALS)
-    assert reverse.tick({"x":16., "y":0.},0.,FLAT,0.,True,stopped=True)[0] == STAIRS
+    assert reverse.tick({"x":15., "y":0.},0.,FLAT,0.,True,stopped=True)[0] == STAIRS
     inside = GaitSchedule(REFERENCE, [{"start_m":0., "end_m":3., "gait":"stairs"},
                                      {"start_m":3., "end_m":20., "gait":"flat"}])
     assert tick(inside,0.)[0] == STAIRS
     assert tick(inside,3.,.5,STAIRS)[0] == FLAT
 
 
-def test_nearby_stairs_merge_and_parallel_road_does_not_skip_progress():
+def test_nearby_stairs_stay_separate_and_parallel_road_does_not_skip_progress():
     intervals = [
         {"start_m":0., "end_m":2., "gait":"flat"},
         {"start_m":2., "end_m":4., "gait":"stairs"},
@@ -87,8 +87,8 @@ def test_nearby_stairs_merge_and_parallel_road_does_not_skip_progress():
         {"start_m":7., "end_m":20., "gait":"flat"},
     ]
     schedule = GaitSchedule(REFERENCE, intervals)
-    assert schedule.stairs == [[1.,7.]]
-    assert tick(schedule,4.5,actual=STAIRS)[1]["target_gait"] == STAIRS
+    assert schedule.gaits == [FLAT, STAIRS, FLAT, STAIRS, FLAT]
+    assert tick(schedule,4.5,actual=STAIRS)[1]["target_gait"] == FLAT
     route = RouteStation([{"x":0.,"y":0.},{"x":20.,"y":0.},{"x":20.,"y":1.},{"x":0.,"y":1.}])
     assert route.update({"x":5.,"y":1.}) == 5.
     assert route.update({"x":4.,"y":0.}) == 4.
@@ -115,7 +115,7 @@ def test_sensor_approach_is_validated_and_stairs_shift_with_its_length():
     task=submit(node,payload)
     assert task['intervals'][0]['source_kind']=='sensor_approach'
     schedule=GaitSchedule(task['reference_path'],task['intervals'])
-    assert schedule.stairs==[[7.,11.]]
+    assert schedule.desired(7.) == FLAT and schedule.desired(8.) == STAIRS
     assert schedule.tick({'x':-3.,'y':0.},0.,FLAT,0.,True,stopped=True)[1]['target_gait']==FLAT
 
 
@@ -162,7 +162,10 @@ def test_worker_stops_until_actual_feedback_and_controller_match(monkeypatch):
     node.gait_schedule = node.gait_task = None
     sent = []
     node.gait_pub = SimpleNamespace(publish=lambda msg: sent.append(msg.data))
-    node.pose = lambda: {"x":4., "y":0., "age_s":.01}
+    from outdoor_nav.core.guidance import RouteGuidance, gait_boundary_points
+    node.route_guidance = RouteGuidance(REFERENCE, REFERENCE[0], REFERENCE[-1],
+                                        checkpoints=gait_boundary_points(REFERENCE, INTERVALS))
+    node.pose = lambda: {"x":5., "y":0., "age_s":.01}
     node.config["sensor_timeout_s"] = 1.
     node.config.update(stop_hold_s=1.,gait_switch_timeout_s=10.)
     node.stationary_since=99.
@@ -178,6 +181,12 @@ def test_worker_stops_until_actual_feedback_and_controller_match(monkeypatch):
     node.status = lambda *_: {"health":{"chassis":True,"localization":True,"motion_enabled":True}}
     monkeypatch.setattr(runtime.time,"monotonic",lambda:100.1)
     OutdoorExecutor.gait_tick(node)
+    assert not sent
+    node.route_guidance.begin_alignment(node.route_guidance.pending_boundary())
+    OutdoorExecutor.gait_tick(node)
+    assert not sent
+    node.route_guidance.complete_boundary(node.route_guidance.pending_boundary())
+    OutdoorExecutor.gait_tick(node)
     assert sent == [STAIRS] and velocities==[0.]
     assert not node.tasks.snapshot()["gait_status"]["confirmed"]
     node.controller_id=lambda:'StairsFollowPath'
@@ -188,6 +197,8 @@ def test_worker_stops_until_actual_feedback_and_controller_match(monkeypatch):
     assert not OutdoorExecutor.motion_allowed(node,node.tasks.snapshot())
     node.active_controller='StairsFollowPath'
     assert OutdoorExecutor.motion_allowed(node,node.tasks.snapshot())
+    node.align_override = SimpleNamespace()
+    assert not OutdoorExecutor.motion_allowed(node,node.tasks.snapshot())
     node.tasks.cancel(task["task_id"])
     OutdoorExecutor.gait_tick(node)
     assert sent == [STAIRS] and node.gait_schedule is None

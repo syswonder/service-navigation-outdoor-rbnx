@@ -22,13 +22,13 @@ def test_remote_route_progress_across_original_grid_boundary():
         assert g.final_leg == (x >= 236)
 
 
-def test_continuous_bends_are_joined_up_to_the_required_turn():
+def test_continuous_bends_are_joined_up_to_the_required_boundary():
     route = [p(0), p(1,.3), p(2), p(3,.3), p(3,4)]
-    g = RouteGuidance(route, route[0], route[-1], turn_degrees=55, segmented=True)
+    g = RouteGuidance(route, route[0], route[-1], checkpoints=[route[3]], segmented=True)
     path, calls = run(g, p(0), grid())
     assert calls == [(1., .3), (2., 0.), (3., .3)]
     assert len(path.poses) == 4
-    assert g.pending_turn() == 3
+    assert g.pending_boundary() == 3
     path, _ = run(g, p(0), grid(), fail=(3,))
     assert path is None and not g.skipped
 

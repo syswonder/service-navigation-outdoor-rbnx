@@ -18,6 +18,8 @@ def test_gait_corner_cannot_be_cut_at_normal_waypoint_tolerance():
     boundary=g.points.indices[1]
     assert g.window({'x':2.6,'y':.1})[-1] == boundary
     assert g.window({'x':2.6,'y':.7})[-1] == boundary
+    assert g.window({'x':2.85,'y':.1})[0] == boundary
+    g.complete_boundary(boundary)
     assert g.window({'x':2.85,'y':.1})[0] > boundary
 
 

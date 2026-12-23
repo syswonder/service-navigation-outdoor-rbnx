@@ -86,7 +86,7 @@ try:
     state.result=result
     reports=[]
     for title,points in [('straight_remote',[p(0),p(80)]),('corner',[p(0),p(4),p(4,4)])]:
-        g=RouteGuidance(points,points[0],points[-1],turn_degrees=55)
+        g=RouteGuidance(points,points[0],points[-1])
         window=g.window(points[0],sparse=True)
         path=asyncio.run(Executor.plan_guided_window(state,g,window,points[0],'isolated'))
         assert path is not None,state.planner_failure

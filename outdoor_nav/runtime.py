@@ -35,8 +35,8 @@ from .configuration import load_runtime
 from .recorder import Recorder
 from .core.scan_health import acquisition_time, acquisition_monotonic, healthy_scan
 from .core.straighten import straighten
-from .core.gait import GaitSchedule, STAIRS, chassis_prepared
-from .core.guidance import projection, through_checkpoints
+from .core.gait import GaitSchedule, FLAT, STAIRS, chassis_prepared
+from .core.guidance import projection
 from .core.scan_gate import stairs_obstacle_off
 from std_srvs.srv import Empty
 from .core.tasks import TaskStore, TERMINAL
@@ -89,7 +89,7 @@ class OutdoorExecutor(Executor):
         self.heading_survey = StraightSurvey()
         self.heading_save_started = False
         self.align_override = None
-        self.turn_guidance = None
+        self.route_guidance = None
         self.stop_failure = None
         self.stop_recovery = None
         self.stop_recovering = False
@@ -293,7 +293,6 @@ class OutdoorExecutor(Executor):
                 return
             if self.gait_task != task["task_id"]:
                 self.gait_schedule = GaitSchedule(task["reference_path"], task["intervals"],
-                    self.config.get("gait_boundary_tolerance_m", .25),
                     max_speed=self.config.get("max_speed_mps", .4),
                     position_slack=self.config.get("fixed_arrival_m", 1.),
                     confirm_s=self.config.get("stop_hold_s", 1.))
@@ -310,19 +309,10 @@ class OutdoorExecutor(Executor):
                 return
             eligible = (all(v for k, v in health.items() if k != "chassis")
                         and chassis_prepared(body, received_age))
-            # Ordinary controller rotation does not change gait. Planned corners
-            # before stairs explicitly retain flat gait until alignment completes.
-            raw = self.raw_command
-            rotating = (0 <= now - self.raw_received < self.config.get("command_timeout_s", 0.5)
-                        and abs(raw.linear.x) < 0.02 and abs(raw.angular.z) > 0.02)
-            guidance = getattr(self, 'turn_guidance', None)
-            route = self.gait_schedule.route
-            route.update(position, now)
-            turn = guidance.pending_turn() if guidance is not None else None
-            if guidance is not None and guidance.route_revision != route.revision:
-                turn = next((i for i in guidance.turns if
-                    guidance.source_stations[guidance.points.indices.index(i)] >=
-                    route.station-guidance.checkpoint_tolerance), None)
+            guidance = getattr(self, 'route_guidance', None)
+            if guidance is None:
+                self.command_pub.publish(Twist())
+                return
             command, status = self.gait_schedule.tick(
                 position, now, body.get("gait"), motion_age + received_age, eligible,
                 motion_ready=body.get("ready") is True and eligible,
@@ -331,10 +321,7 @@ class OutdoorExecutor(Executor):
                          and now-self.velocity_at < self.config.get("localization_timeout_s", 3.0)),
                 timeout_s=self.config["gait_switch_timeout_s"],
                 prepare_timeout_s=self.config.get("gait_prepare_timeout_s", 15.),
-                rotating=rotating,
-                flat_turn_station=(guidance.source_stations[guidance.points.indices.index(turn)]
-                                   if turn is not None else None),
-                hold_flat=turn is not None and guidance.index == turn)
+                guidance=guidance)
             supported = body.get('supported_gaits')
             if status['target_gait'] and (not isinstance(supported, list) or status['target_gait'] not in supported):
                 command = None
@@ -520,6 +507,7 @@ class OutdoorExecutor(Executor):
         state = task.get("gait_status") or {}
         now = time.monotonic()
         return (state.get("motion_allowed") is True
+                and (getattr(self, "align_override", None) is None or state.get("target_gait") == FLAT)
                 and self.chassis.get('ready') is True
                 and chassis_prepared(self.chassis, now-self.chassis_at)
                 and self.chassis.get("gait") == state.get("target_gait")
@@ -780,7 +768,7 @@ class OutdoorExecutor(Executor):
     def navigation_progress(self, now, task, pose, health):
         progress = dict(getattr(self, 'execution_progress', {}))
         active = bool(task and task['state'] not in TERMINAL)
-        guidance = getattr(self, 'turn_guidance', None)
+        guidance = getattr(self, 'route_guidance', None)
         valid_pose = active and guidance is not None and health.get('tf') and health.get('localization') and health.get('heading')
         waypoint = guidance.next_waypoint(pose) if valid_pose else None
         waiting = progress.get('waiting_since')
@@ -900,7 +888,7 @@ class OutdoorExecutor(Executor):
             health[name] = value and now - stamp < 5
         pose = self.pose()
         health["tf"] = pose is not None and pose["age_s"] < c.get("pose_timeout_s", 3.0)
-        guidance = getattr(self, "turn_guidance", None)
+        guidance = getattr(self, "route_guidance", None)
         next_waypoint = (guidance.next_waypoint(pose)
                          if guidance is not None and health["tf"] and owned
                          and owned["state"] in ("planning", "navigating", "replanning")
@@ -1058,8 +1046,7 @@ class OutdoorExecutor(Executor):
         path = NavPath()
         path.header.frame_id = "map"
         path.header.stamp = self.get_clock().now().to_msg()
-        indices = through_checkpoints(guidance.points, guidance.checkpoints, window, position)
-        vertices = [position, *(guidance.points[i] for i in indices)]
+        vertices = [position, *(guidance.points[i] for i in window)]
         points = [position]
         for a, b in zip(vertices, vertices[1:]):
             steps = max(1, math.ceil(math.hypot(b['x']-a['x'], b['y']-a['y'])/.1))

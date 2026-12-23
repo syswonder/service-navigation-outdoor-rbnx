@@ -136,28 +136,12 @@ def test_progress_advances_at_the_adjusted_station():
     assert guidance.points[-1] == goal
 
 
-def test_boundary_leg_extends_past_the_checkpoint():
-    # Field replay: the campus route enters the stairs on a 0.34 m stub that
-    # ends exactly on the gait boundary; pure pursuit orbited it instead of
-    # crossing. The controller path must keep going through the boundary.
-    from outdoor_nav.core.guidance import through_checkpoints
-    points = [{"x": 9.17, "y": 10.33}, {"x": 8.99, "y": 10.22},
-              {"x": 7.99, "y": 10.22}, {"x": 6.99, "y": 10.22},
-              {"x": 3.65, "y": 10.27}]
-    position = {"x": 9.31, "y": 10.35}
-    indices = through_checkpoints(points, {1}, (1,), position)
-    assert indices[:2] == [1, 2]
-    assert len(indices) >= 3
-    last = points[indices[-1]]
-    assert math.hypot(last["x"] - position["x"], last["y"] - position["y"]) >= 3.0
-
-
-def test_ordinary_window_is_not_extended():
-    from outdoor_nav.core.guidance import through_checkpoints
-    points = [{"x": 0., "y": 0.}, {"x": 1., "y": 0.}, {"x": 2., "y": 0.}]
-    assert through_checkpoints(points, {2}, (0, 1), {"x": 0., "y": 0.}) == [0, 1]
-    # A checkpoint at the end of the route has nothing to extend into.
-    assert through_checkpoints(points, {2}, (2,), {"x": 2., "y": 0.}) == [2]
+def test_stair_path_ends_at_boundary_not_on_outgoing_leg():
+    from outdoor_nav.core.guidance import RouteGuidance
+    points = [dict(x=0., y=0.),dict(x=2., y=0.),dict(x=2., y=3.)]
+    g = RouteGuidance(points,points[0],points[-1],checkpoints=[points[1]])
+    assert g.points[g.window(points[0])[-1]] == points[1]
+    assert g.window(points[1]) == (g.pending_boundary(),)
 
 
 def test_station_passes_a_gait_boundary_after_a_wide_stair_exit():

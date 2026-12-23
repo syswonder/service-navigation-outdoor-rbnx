@@ -390,7 +390,7 @@ class Executor(Node):
         )
         command = override if override is not None else self.raw_command
         # Suppress small steering corrections while translating, not the slow
-        # in-place turns needed after a stair exit. Corner alignment also has
+        # in-place turns needed after a stair exit. Boundary alignment also has
         # its own override and must not be filtered here.
         if override is None:
             deadband = self.config.get("nav2_angular_deadband_rps", 0.0)
@@ -787,13 +787,11 @@ class Executor(Node):
             guidance = RouteGuidance(state['reference_path'], self.pose() or state['reference_path'][0], state['goal'],
                 checkpoints=gait_boundary_points(state['reference_path'],state.get('intervals',[])),
                 checkpoint_tolerance=self.config.get('gait_boundary_tolerance_m',.25),
-                turn_degrees=self.config.get('corner_turn_degrees',55.),
-                turn_support_m=self.config.get('corner_support_m',.8),
                 segmented=self.runtime.get('ranger_segments', False) and not state.get('intervals'),
                 lookahead_min_m=self.config['flat_lookahead_min_m'],
                 lookahead_max_m=self.config['flat_lookahead_max_m'],
                 cut_tolerance_m=self.config['flat_cut_tolerance_m'])
-            self.turn_guidance = guidance
+            self.route_guidance = guidance
             self.handled_route_revision = 0
             self.tasks.update(task_id, state="planning")
             position = await self.wait_for_ready_pose(task_id)
@@ -834,24 +832,41 @@ class Executor(Node):
                     guidance.sync_route(schedule.route)
                 controller_id = self.controller_id()
                 window = guidance.window(position, sparse=controller_id != 'StairsFollowPath')
-                turn = guidance.pending_turn()
-                if (turn is not None and guidance.index == turn
+                boundary = guidance.pending_boundary()
+                if (boundary is not None and guidance.index == boundary
                         and (math.dist((position['x'],position['y']),
-                                       (guidance.points[turn]['x'],guidance.points[turn]['y'])) <= guidance.checkpoint_tolerance
+                                       (guidance.points[boundary]['x'],guidance.points[boundary]['y'])) <= guidance.checkpoint_tolerance
                              or (guidance.matched_station is not None and guidance.matched_station >=
-                                 guidance.source_stations[guidance.points.indices.index(turn)])
-                             or arrived_at_checkpoint(position, guidance.target(turn-1),
-                                                      guidance.points[turn], guidance.checkpoint_tolerance))):
+                                 guidance.source_stations[guidance.points.indices.index(boundary)])
+                             or arrived_at_checkpoint(position, guidance.target(boundary-1),
+                                                      guidance.points[boundary], guidance.checkpoint_tolerance))):
                     self.stopping = True
                     self.execution_progress['phase'] = 'aligning'
-                    self.tasks.update(task_id, reason="到达大转角，停车对准下一路段")
+                    self.tasks.update(task_id, reason="到达步态切换点，停车对准下一路段")
                     if not await self.release_controller(follow_requests,follow_results) or not await self.confirm_stop():
-                        raise RuntimeError("Cannot confirm stop before corner alignment")
-                    if await self.align_to_heading(guidance.turns[turn],task_id) is False:
+                        raise RuntimeError("Cannot confirm stop before gait boundary alignment")
+                    with self.state_lock:
+                        if guidance.pending_boundary() != boundary:
+                            continue
+                        guidance.begin_alignment(boundary)
+                    # wait_for_ready_pose inside alignment requires confirmed flat feedback.
+                    if await self.align_to_heading(guidance.boundary_headings[boundary],task_id) is False:
                         continue
                     if not await self.confirm_stop():
-                        raise RuntimeError("Cannot confirm stop after corner alignment")
-                    guidance.complete_turn(turn)
+                        raise RuntimeError("Cannot confirm stop after gait boundary alignment")
+                    stopped = await self.wait_for_ready_pose(task_id)
+                    if guidance.aligning_boundary != boundary:
+                        continue
+                    # A delayed chassis may coast past the target during braking.
+                    error = guidance.boundary_headings[boundary] - stopped['yaw']
+                    if abs(math.atan2(math.sin(error), math.cos(error))) > self.config['align_yaw_tolerance_rad']:
+                        continue
+                    with self.state_lock:
+                        if self.interrupted(task_id):
+                            raise InterruptedError("Task canceled before gait switch")
+                        if guidance.aligning_boundary != boundary:
+                            continue
+                        guidance.complete_boundary(boundary)
                     self.execution_progress['phase'] = 'planning'
                     current_points, follow_result, sent_window, controller_used = [], None, None, None
                     # Rotation is intentional stationary time, not a controller stall.
@@ -1133,7 +1148,7 @@ class Executor(Node):
                     outcome, reason = "failed", "Simulation clock moved backward"
                 self.stopping = True
                 self.align_override = None
-                self.turn_guidance = None
+                self.route_guidance = None
                 released = await self.release_controller(
                     follow_requests, follow_results
                 )

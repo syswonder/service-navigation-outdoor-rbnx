@@ -70,22 +70,21 @@ def test_in_map_target_is_one_navfn_call():
     assert path is not None and calls == [(6.,0.)]
 
 
-@pytest.mark.parametrize('checkpoint', [False, True])
-def test_window_starting_at_corner_or_boundary_never_plans_beyond_it(checkpoint):
+def test_window_never_plans_beyond_boundary():
     a,b,c = p(0),p(4),p(4,4)
-    g = RouteGuidance([a,b,c], a,c, checkpoints=[b] if checkpoint else [], turn_degrees=55)
+    g = RouteGuidance([a,b,c], a,c, checkpoints=[b])
     i = g.points.indices[1]
     path,calls = run(g,p(3.7),grid())
     assert g.index == i and calls == [(4.,0.)] and path is not None
     path,calls = run(g,p(3.7),grid(),fail=(1,))
     assert path is None and calls == [(4.,0.)] and not g.skipped
     assert g.window(p(4), sparse=True) == (i,)
-    g.complete_turn(i)
+    g.complete_boundary(i)
     assert g.window(p(4), sparse=True)[0] > i
 
 
 def test_failed_ordinary_bend_tries_nearby_goals_not_the_next_leg():
-    g = RouteGuidance([p(0),p(4),p(8,2)],p(0),p(8,2),turn_degrees=55)
+    g = RouteGuidance([p(0),p(4),p(8,2)],p(0),p(8,2))
     path,calls = run(g,p(0),grid(),fail=(1,))
     assert path is not None and len(calls)==2
     assert 4. < calls[0][0] < 8.
@@ -165,8 +164,8 @@ def test_all_navfn_failures_stop_after_bounded_candidates():
 
 def test_gradual_curve_preserves_shape_without_half_metre_targets():
     points=[p(30*math.sin(i*math.pi/40),30*(1-math.cos(i*math.pi/40))) for i in range(21)]
-    g=RouteGuidance(points,points[0],points[-1],turn_degrees=55)
-    assert not g.turns
+    g=RouteGuidance(points,points[0],points[-1])
+    assert not g.boundary_headings
     assert len(g.points.corners)>2
     assert all(projection(v,g.points.corners)['distance_m']<=.05+1e-6 for v in points)
     first=g.window(points[0],sparse=True)[0]
@@ -179,17 +178,18 @@ def test_gradual_curve_preserves_shape_without_half_metre_targets():
 
 def test_u_route_does_not_jump_to_nearby_final_point():
     pts=[p(0),p(10),p(10,1),p(0,1)]
-    g=RouteGuidance(pts,pts[0],pts[-1],turn_degrees=55)
+    g=RouteGuidance(pts,pts[0],pts[-1])
     w=g.window(p(0),sparse=True)
-    assert g.points[w[0]]==p(10)
+    assert g.points[w[0]]==p(10,.5)
     assert g.points[w[0]] != pts[-1]
 
 
-def test_stair_dense_window_and_extension_remain_available():
+def test_stair_dense_window_resumes_after_alignment():
     g=RouteGuidance([p(0),p(3),p(3,6)],p(0),p(3,6),checkpoints=[p(3)])
     assert len(g.window(p(0)))>1
     assert g.window(p(0),sparse=True)==(g.points.indices[1],)
     g.window(p(3))
+    g.complete_boundary(g.pending_boundary())
     dense=g.window(p(3,1))
     assert len(dense)>1 and all(g.points[i]['x']==3. for i in dense)
 
@@ -236,7 +236,7 @@ def test_stale_planning_snapshot_is_not_rescued_by_fresh_publication():
     assert path is None
 
 
-def test_moving_target_stops_at_next_gait_boundary_or_turn():
+def test_moving_target_stops_at_next_gait_boundary_but_not_flat_bend():
     g=RouteGuidance([p(0),p(80),p(80,4)],p(0),p(80,4),checkpoints=[p(80)])
     i=g.points.indices[1]
     path,_=run(g,p(0),grid())
@@ -244,10 +244,10 @@ def test_moving_target_stops_at_next_gait_boundary_or_turn():
     assert g.window(p(9),sparse=True)[0] < i
     assert g.window(p(74),sparse=True)==(i,)
     assert not g.adjusted and not g.skipped
-    turn=RouteGuidance([p(0),p(40),p(40,4)],p(0),p(40,4),turn_degrees=55)
+    turn=RouteGuidance([p(0),p(40),p(40,4)],p(0),p(40,4))
     j=turn.points.indices[1]
     assert turn.window(p(0),sparse=True)[0] < j
-    assert turn.window(p(35),sparse=True)==(j,)
+    assert turn.window(p(35),sparse=True)[0] > j
 
 
 def test_lookahead_uses_along_road_projection_and_respects_short_boundaries():
