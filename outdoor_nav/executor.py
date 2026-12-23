@@ -30,6 +30,7 @@ from unique_identifier_msgs.msg import UUID
 from .http import ApiError, serve
 from .core.guidance import RouteGuidance, arrived_at_checkpoint, leg_goal_tolerance
 from .core.ranger_planning import plan_segments
+from .core.ranger_turn import TurnWatch
 from .core.rolling_goal import candidates as rolling_candidates, path_within_window, stops_before_guide
 from .core.tasks import TaskStore, TERMINAL, ProgressBudget
 from rclpy.parameter import Parameter
@@ -389,10 +390,8 @@ class Executor(Node):
             < (self.config["command_timeout_s"] if self.hardware else 0.5)
         )
         command = override if override is not None else self.raw_command
-        # Suppress small steering corrections while translating, not the slow
-        # in-place turns needed after a stair exit. Boundary alignment also has
-        # its own override and must not be filtered here.
-        if override is None:
+        # Ranger applies the translating deadband in the clearance-aware watchdog.
+        if override is None and not getattr(self, "runtime", {}).get("ranger_segments"):
             deadband = self.config.get("nav2_angular_deadband_rps", 0.0)
             if (deadband > 0.0 and abs(command.linear.x) >= 0.05
                     and abs(command.angular.z) < deadband):
@@ -787,6 +786,8 @@ class Executor(Node):
             guidance = RouteGuidance(state['reference_path'], self.pose() or state['reference_path'][0], state['goal'],
                 checkpoints=gait_boundary_points(state['reference_path'],state.get('intervals',[])),
                 checkpoint_tolerance=self.config.get('gait_boundary_tolerance_m',.25),
+                horizon=self.config.get("planning_horizon_m", 6.),
+                spacing=self.config.get("station_spacing_m", 4.),
                 segmented=self.runtime.get('ranger_segments', False) and not state.get('intervals'),
                 lookahead_min_m=self.config['flat_lookahead_min_m'],
                 lookahead_max_m=self.config['flat_lookahead_max_m'],
@@ -806,6 +807,7 @@ class Executor(Node):
             blocked_since, recovery_reset = None, False
             sent_window = None
             last_plan, last_send = -math.inf, -math.inf
+            turn_watch = TurnWatch()
             policy = self.config if self.hardware else {}
             budget = ProgressBudget(
                 planner_patience_s=policy.get("planner_patience_s", 0.0),
@@ -965,7 +967,16 @@ class Executor(Node):
                         raise RuntimeError(
                             "Controller could not make progress on this road"
                         )
-                if not current_points or guidance_changed or now - last_plan >= 1.0:
+                stalled = False
+                if guidance.segmented:
+                    stamp = time.monotonic()
+                    guard = self.guard
+                    tracking = (controller_id == "FollowPath" and current_points
+                                and not guidance_changed and not self.stopping
+                                and stamp - self.guard_at < self.config["command_timeout_s"]
+                                and not guard.get("blocked_reasons"))
+                    stalled = turn_watch.update(stamp, position, guard.get("output"), tracking)
+                if stalled or not current_points or guidance_changed or now - last_plan >= 1.0:
                     last_plan = now
                     path = await self.guided_path(guidance, window, position, task_id)
                     points = (
@@ -1021,7 +1032,7 @@ class Executor(Node):
                         else None
                     )
                     if (
-                        not guidance_changed
+                        not guidance_changed and not stalled
                         and current_points
                         and follow_result
                         and not follow_result.done()
@@ -1040,6 +1051,7 @@ class Executor(Node):
                     lateral_m = lateral_difference(points, current_points) if current_points else None
                     trigger = (
                         "obstacle" if obstruction is not None else
+                        "turn_stall" if stalled else
                         "recovery" if recovery_reset else
                         "guidance" if guidance_changed else
                         "periodic"
@@ -1075,6 +1087,7 @@ class Executor(Node):
                     follow_result = follower.get_result_async()
                     follow_results[pending] = follow_result
                     current_points, last_send = points, now
+                    turn_watch = TurnWatch()
                     sent_window = window
                     revision = (
                         self.tasks.snapshot(task_id, include_paths=False)[

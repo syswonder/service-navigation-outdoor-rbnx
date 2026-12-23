@@ -23,6 +23,16 @@ int main()
   const auto center = straight_preview(line, origin, 0, goal, 1.8);
   check(center.active && center.score(0.4, 0) == 0, "straight steering");
   check(center.score(0.4, -0.1) == center.score(0.4, 0.1), "symmetric penalty");
+  auto dynamic = center;
+  dynamic.set_reference(-.08, .1);
+  check(dynamic.score(.4, -.08) == 0 && dynamic.score(.2, 0) > 0, "use map rate");
+  dynamic.set_reference(-.08, .25);
+  check(dynamic.score(.4, 0) == 0, "expired reference falls back");
+  dynamic.set_reference(std::numeric_limits<double>::quiet_NaN(), .1);
+  check(dynamic.score(.4, 0) == 0, "nonfinite reference falls back");
+  outdoor_dwb_critics::Preview blocked{};
+  blocked.set_reference(.1, 0);
+  check(!blocked.use_reference && blocked.score(.4, 0) == 0, "no blocked bias");
   const auto left = straight_preview(line, {0, .2}, 0, goal, 1.8);
   check(left.active && left.score(.4, -.05) < left.score(.4, .05), "correct toward the path");
   check(center.score(.4, .25, 0.) == center.score(.4, .25), "zero weight preserves scoring");

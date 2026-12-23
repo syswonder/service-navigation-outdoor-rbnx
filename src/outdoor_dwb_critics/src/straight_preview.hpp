@@ -18,12 +18,22 @@ struct Preview
   double curvature = 0.0;
   double weight = 1.0;
 
+  // Retain the geometry-based fade even when using a map-relative rate.
+  double reference_rate = 0.0;
+  bool use_reference = false;
+
+  void set_reference(double rate, double age)
+  {
+    use_reference = active && age >= 0.0 && age < 0.25 && std::abs(rate) <= 0.45;
+    reference_rate = rate;
+  }
+
   double score(double speed, double turn_rate, double angular_velocity_weight = 0.0) const
   {
     if (!active) {
       return 0.0;
     }
-    const double error = std::abs(turn_rate - speed * curvature);
+    const double error = std::abs(turn_rate - (use_reference ? reference_rate : speed * curvature));
     return weight * (error + angular_velocity_weight * turn_rate * turn_rate);
   }
 };

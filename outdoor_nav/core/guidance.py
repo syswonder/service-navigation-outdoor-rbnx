@@ -57,7 +57,7 @@ def validate_point(value):
 
 
 def free_via_point(point, grid, radius_m=1.0):
-    """Move an occupied temporary station within 1 m; never invent free space.
+    """Move an occupied temporary station within the search radius; never invent free space.
 
     The collision-aware planner still has to connect this candidate. Final
     destinations must not be passed through this function.
@@ -89,12 +89,12 @@ def free_via_point(point, grid, radius_m=1.0):
     return best
 
 
-def observed_obstacle(point, grid, robot, now_s, timeout_s=3.0, scan=None):
-    """Only known occupied cells in the live lidar's six-metre marking range."""
+def observed_obstacle(point, grid, robot, now_s, timeout_s=3.0, scan=None, max_range=6.):
+    """Only known occupied cells in the live lidar's configured marking range."""
     if grid is None or grid.header.frame_id != "map":
         return False
     stamp = grid.header.stamp.sec + grid.header.stamp.nanosec / 1e9
-    if not -0.1 <= now_s-stamp < timeout_s or distance(point, robot) > 6.0:
+    if not -0.1 <= now_s-stamp < timeout_s or distance(point, robot) > max_range:
         return False
     if scan is not None:
         # Confirm a current return near this station, rather than skip on an
@@ -233,7 +233,7 @@ class RouteGuidance:
     """Ordered shape guides with dense stations retained for stair tracking."""
 
     def __init__(self, reference, start, goal, checkpoints=(), checkpoint_tolerance=.25,
-                 segmented=False,
+                 segmented=False, horizon=6., spacing=4.,
                  lookahead_min_m=2., lookahead_max_m=20., cut_tolerance_m=.5):
         self.lookahead_min_m = lookahead_min_m
         self.lookahead_max_m = lookahead_max_m
@@ -274,7 +274,8 @@ class RouteGuidance:
         self.matched_station = None
         corners = [points[i] for i in sorted(keep)]
         self.segmented = segmented
-        self.points = SampledPolyline(corners, 4.0 if segmented else .5)
+        self.horizon = horizon if segmented else 6.
+        self.points = SampledPolyline(corners, spacing if segmented else .5)
         self.bends = set(self.points.indices[1:])
         self.index = min(1, len(self.points) - 1)
         self.skipped = set()
@@ -411,7 +412,7 @@ class RouteGuidance:
         # Bound per-replan action calls even for extremely tightly spaced bends.
         while end not in self.checkpoints and end + 1 < len(self.points) and end - self.index < 11:
             segment = distance(self.points[end], self.points[end + 1])
-            if ahead + segment > 6.0 + 1e-6:
+            if ahead + segment > self.horizon + 1e-6:
                 break
             ahead += segment
             end += 1

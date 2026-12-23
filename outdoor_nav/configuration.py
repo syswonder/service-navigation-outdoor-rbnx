@@ -19,6 +19,9 @@ DEFAULTS = {
     "float_arrival_m": 1.0,
     "max_speed_mps": 0.4,
     "max_angular_speed_rps": 0.4,
+    "planning_horizon_m": 6.,
+    "station_spacing_m": 4.,
+    "mask_front_echo": True,
     "flat_speed_mps": 0.4,
     "stairs_speed_mps": 0.15,
     "flat_lookahead_min_m": 2.0,
@@ -96,13 +99,17 @@ def validate(config, base=None):
     params = yaml.safe_load(path.read_text())
     controller = params["controller_server"]["ros__parameters"]
     ranger = controller.get("FollowPath", {}).get("plugin") == "outdoor_dwb_critics::DelayAwareDWBController"
-    policy = {**DEFAULTS, **config.get("policy", {})}
+    policy = DEFAULTS.copy()
+    if ranger:
+        policy.update(
+            planning_horizon_m=8., station_spacing_m=2., mask_front_echo=False,
+            nav2_angular_deadband_rps=.03, min_angular_speed_rps=.01,
+            footprint_radius_m=.8, inflation_padding_m=.25, inflation_cost_scaling=3.,
+        )
+    policy.update(config.get("policy", {}))
     for key in ("flat_speed_mps", "stairs_speed_mps"):
         if key not in config.get("policy", {}) and type(policy["max_speed_mps"]) in (float, int):
             policy[key] = min(policy[key], policy["max_speed_mps"])
-    if ranger and "min_angular_speed_rps" not in config.get("policy", {}):
-        # Dec 18 Ranger runtime: floor nonzero output, never raise DWB's sampling minimum.
-        policy["min_angular_speed_rps"] = .01
     if set(policy) - DEFAULTS.keys():
         raise ValueError(
             "Unknown policy keys: " + str(sorted(set(policy) - DEFAULTS.keys()))
@@ -140,7 +147,8 @@ def validate(config, base=None):
         if policy[key] <= 0:
             raise ValueError(key + " must be positive")
     if not (
-        0 < policy['align_yaw_tolerance_rad'] < math.pi
+        1 <= policy["station_spacing_m"] <= policy["planning_horizon_m"] <= 8
+        and 0 < policy['align_yaw_tolerance_rad'] < math.pi
         and 0 < policy["max_speed_mps"] <= 1.0
         and 0 < policy["max_angular_speed_rps"] <= 0.4
         and 0 < policy["flat_speed_mps"] <= policy["max_speed_mps"]

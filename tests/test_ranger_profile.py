@@ -40,6 +40,8 @@ def test_ranger_uses_smoother_history_and_external_feedback():
     assert follow["trajectory_generator_name"] == "outdoor_dwb_critics::DelayTrajectoryGenerator"
     assert follow["steering_command_history_topic"] == "/navigation/controller_command"
     assert follow["StraightPreview.class"] == "outdoor_dwb_critics::StraightPreviewCritic"
+    assert follow["StraightPreview.dynamic_angle"] is True
+    assert runtime["policy"]["station_spacing_m"] == 2.0
     assert {"BaseObstacle", "StraightPreview"} <= set(follow["critics"])
     assert (follow["vx_samples"], follow["vtheta_samples"], follow["sim_time"]) == (12, 120, 3.0)
 
@@ -63,8 +65,9 @@ def test_ranger_deployment_is_ready_for_nonmotion_checks(ranger_deployment):
     assert not policy["motion_enabled"] and not policy["calibrated"]
     assert runtime["velocity_output_topic"] == "/robonix/nomotion/outdoor_cmd_vel"
     assert policy["ranger_mid360"] and policy["low_latency_inputs"] and policy["obstacle_layer_enabled"]
-    assert policy["min_angular_speed_rps"] == .01 and policy["nav2_angular_deadband_rps"] == 0.
-    assert policy["max_speed_mps"] == .3 and policy["max_angular_speed_rps"] == .4
+    assert policy["min_angular_speed_rps"] == .01 and policy["nav2_angular_deadband_rps"] == .03
+    assert policy["max_speed_mps"] == policy["flat_speed_mps"] == .6
+    assert policy["max_angular_speed_rps"] == .4 and policy["stairs_speed_mps"] == .15
     assert policy["stopped_linear_mps"] == .1 and policy["transform_tolerance_s"] == 3.
 
 
@@ -89,6 +92,12 @@ def test_ranger_guard_floor_applies_only_to_nonzero_output(ranger_deployment):
         guard.command.angular.z = command
         Watchdog.tick(guard)
         assert guard.pub.publish.call_args.args[0].angular.z == expected
+    guard.command.linear.x = .4
+    guard.command.angular.z = -.02
+    for clear in (True, False):
+        guard.clear_ahead = clear
+        Watchdog.tick(guard)
+        assert guard.pub.publish.call_args.args[0].angular.z == (0. if clear else -.02)
 
 
 @pytest.mark.parametrize("profile", ["example", "ranger"])
@@ -99,7 +108,7 @@ def test_launch_preserves_controller_and_deployment_policy(tmp_path, profile, ra
         "params_file": str(ROOT / "config/nav2_params.example.yml"),
         "policy": {"max_speed_mps": .27},
     })
-    speed = .3 if profile == "ranger" else .27
+    speed = .4 if profile == "ranger" else .27
     validated["run_dir"] = str(tmp_path)
     runtime = tmp_path / "runtime.json"
     assert validated["ranger_segments"] == (profile == "ranger")
@@ -114,6 +123,11 @@ def test_launch_preserves_controller_and_deployment_policy(tmp_path, profile, ra
     assert controller["FollowPath"]["plugin"] == expected
     assert controller["FollowPath"]["max_vel_x"] == speed
     if profile == "ranger":
+        assert controller["FollowPath"]["xy_goal_tolerance"] == .1
+        assert controller["FollowPath"]["RotateToGoal.xy_goal_tolerance"] == .1
+        local = params["local_costmap"]["local_costmap"]["ros__parameters"]
+        assert local["width"] == 18 and local["obstacle_layer"]["scan"]["obstacle_max_range"] == 8.
+        assert local["inflation_layer"]["inflation_radius"] == 1.05
         assert controller["FollowPath"]["transform_tolerance"] == .2
         assert controller["FollowPath"]["steering_delay_s"] == .14
         assert controller["FollowPath"]["trans_stopped_velocity"] == .03

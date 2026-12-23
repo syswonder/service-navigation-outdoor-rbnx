@@ -36,11 +36,15 @@ service:
         heading_source: wit_imu
         low_latency_inputs: true
         ranger_mid360: true
-        max_speed_mps: 0.3
+        max_speed_mps: 0.6
+        flat_speed_mps: 0.6
         max_angular_speed_rps: 0.4
         # Guard floor for nonzero turns only. Preserve small DWB corrections.
         min_angular_speed_rps: 0.01
-        nav2_angular_deadband_rps: 0.0
+        nav2_angular_deadband_rps: 0.03
+        mask_front_echo: false
+        planning_horizon_m: 8.0
+        station_spacing_m: 2.0
         # Worker stop check and cloud projection. Nav2 has separate thresholds.
         stopped_linear_mps: 0.10
         stopped_angular_rps: 0.06
@@ -49,10 +53,10 @@ service:
         sensor_timeout_s: 1.0
         localization_timeout_s: 3.0
         command_timeout_s: 0.5
-        footprint_radius_m: 0.6
+        footprint_radius_m: 0.8  # 0.60 body + 0.20 localization allowance
         obstacle_layer_enabled: true
-        inflation_padding_m: 0.1
-        inflation_cost_scaling: 5.0
+        inflation_padding_m: 0.25
+        inflation_cost_scaling: 3.0
         scan_range_min_m: 0.5
         cloud_min_height_near_m: 0.2
         cloud_min_height_far_m: 0.5

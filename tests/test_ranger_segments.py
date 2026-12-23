@@ -80,3 +80,16 @@ def test_skip_needs_lidar_evidence_and_a_successful_detour():
     assert run(g, pos, m, fail=(1,2), scan=scan)[0] is None and not g.skipped
     path, calls = run(g, pos, m, fail=(1,), scan=scan)
     assert path and calls == [(4., 0.), (8., 0.)] and g.skipped == {1}
+
+
+def test_preview_avoids_occupied_eight_metre_station_but_keeps_final_goal():
+    m = grid()
+    m.data[50*100+90] = 100
+    for end in (24, 8):
+        g = RouteGuidance([], p(0), p(end), segmented=True, horizon=8., spacing=2.)
+        path, calls = run(g, p(0), m, fail=(4,) if end == 8 else ())
+        assert calls[:3] == [(2.,0.), (4.,0.), (6.,0.)]
+        if end == 24:
+            assert calls[3] != (8.,0.) and 4 in g.adjusted
+        else:
+            assert calls[3] == (8.,0.) and not g.skipped

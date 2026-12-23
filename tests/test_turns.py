@@ -174,3 +174,16 @@ def test_boundary_alignment_override_is_not_nav2_deadband_filtered():
     scope={'time':S(monotonic=lambda:10.1),'Twist':Twist}
     method('safety_tick',scope)(node)
     assert sent[-1].angular.z==.05
+
+
+def test_ranger_defers_small_pivots_to_scan_aware_guard():
+    command = Twist()
+    command.angular.z = .02
+    sent = []
+    node = S(runtime={'ranger_segments': True}, owner='task', stopping=False,
+             tasks=S(snapshot=lambda *a, **k: {'cancel_requested':False, 'state':'navigating'}),
+             status=lambda *a: {'ready':True}, motion_allowed=lambda t:True, hardware=True,
+             config={'command_timeout_s':.5, 'nav2_angular_deadband_rps':.03},
+             raw_command=command, raw_received=10., command_pub=S(publish=sent.append))
+    method('safety_tick', {'time':S(monotonic=lambda:10.1), 'Twist':Twist})(node)
+    assert sent[-1].angular.z == .02

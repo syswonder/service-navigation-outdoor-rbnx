@@ -37,11 +37,11 @@ controller_server:
       steering_command_history_topic: /navigation/controller_command
       min_vel_x: 0.0
       min_vel_y: 0.0
-      max_vel_x: 0.3
+      max_vel_x: 0.6
       max_vel_y: 0.0
       max_vel_theta: 0.4
       min_speed_xy: 0.0
-      max_speed_xy: 0.3
+      max_speed_xy: 0.6
       min_speed_theta: 0.0
       acc_lim_x: 0.3
       acc_lim_y: 0.0
@@ -57,7 +57,7 @@ controller_server:
       angular_granularity: 0.05
       transform_tolerance: 0.2
       trans_stopped_velocity: 0.03
-      xy_goal_tolerance: 0.50
+      xy_goal_tolerance: 0.10
       short_circuit_trajectory_evaluation: true
       critics: [RotateToGoal, Oscillation, BaseObstacle, GoalAlign, PathAlign, PathDist, GoalDist, StraightPreview]
       BaseObstacle.scale: 0.02
@@ -66,13 +66,14 @@ controller_server:
       PathDist.scale: 0.5
       GoalDist.scale: 2.0
       RotateToGoal.scale: 1.5
-      RotateToGoal.xy_goal_tolerance: 0.50
+      RotateToGoal.xy_goal_tolerance: 0.10
       RotateToGoal.slowing_factor: 1.0
       RotateToGoal.lookahead_time: 0.5
       StraightPreview.class: outdoor_dwb_critics::StraightPreviewCritic
       StraightPreview.scale: 0.75
       StraightPreview.prediction_fade_curvature_per_m: 0.15
       StraightPreview.lookahead_m: 1.8
+      StraightPreview.dynamic_angle: true
       StraightPreview.october_tracking: true
       StraightPreview.corridor_half_width_m: 0.85
       StraightPreview.angular_velocity_weight: 0.25
@@ -81,7 +82,7 @@ velocity_smoother:
     use_sim_time: false
     smoothing_frequency: 20.0
     feedback: OPEN_LOOP
-    max_velocity: [0.3, 0.0, 0.4]
+    max_velocity: [0.6, 0.0, 0.4]
     min_velocity: [0.0, 0.0, -0.4]
     max_accel: [0.3, 0.0, 0.6]
     max_decel: [-0.3, 0.0, -0.6]

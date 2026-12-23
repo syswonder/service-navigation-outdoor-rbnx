@@ -1,4 +1,7 @@
+#include <memory>
+#include <mutex>
 #include <stdexcept>
+#include "geometry_msgs/msg/twist_stamped.hpp"
 #include <string>
 
 #include "dwb_core/trajectory_critic.hpp"
@@ -30,6 +33,21 @@ public:
       node->declare_parameter(october_parameter, rclcpp::ParameterValue(false));
     }
     october_tracking_ = node->get_parameter(october_parameter).as_bool();
+    const auto dynamic = prefix + "dynamic_angle";
+    if (!node->has_parameter(dynamic)) {
+      node->declare_parameter(dynamic, rclcpp::ParameterValue(false));
+    }
+    if (node->get_parameter(dynamic).as_bool()) {
+      clock_ = node->get_clock();
+      reference_ = std::make_shared<Reference>();
+      subscription_ = node->create_subscription<geometry_msgs::msg::TwistStamped>(
+        "/navigation/straight_reference", rclcpp::QoS(1),
+        [ref = reference_](geometry_msgs::msg::TwistStamped::SharedPtr msg) {
+          std::lock_guard<std::mutex> lock(ref->mutex);
+          ref->stamp = msg->header.stamp.sec + 1e-9 * msg->header.stamp.nanosec;
+          ref->rate = msg->twist.angular.z;
+        });
+    }
     lookahead_ = parameter("lookahead_m", 1.8);
     half_width_ = parameter("corridor_half_width_m", 0.85);
     angular_velocity_weight_ = parameter("angular_velocity_weight", 0.0);
@@ -70,6 +88,10 @@ public:
       path_, robot, pose.theta, goal_, lookahead_, october_tracking_, forward_speed_);
     if (candidate.active && corridor_clear(robot, pose.theta)) {
       preview_ = candidate;
+      if (reference_) {
+        std::lock_guard<std::mutex> lock(reference_->mutex);
+        preview_.set_reference(reference_->rate, clock_->now().seconds() - reference_->stamp);
+      }
     }
     return true;
   }
@@ -77,9 +99,14 @@ public:
   void apply_prediction(const SteeringState & state) override
   {
     const Point robot{state.x, state.y};
+    const auto measured = preview_;
     preview_ = predicted_preview(
       preview_, path_, robot, state.yaw, goal_, lookahead_, fade_curvature_,
       october_tracking_, forward_speed_);
+    if (preview_.active && measured.use_reference) {
+      preview_.reference_rate = measured.reference_rate;
+      preview_.use_reference = true;
+    }
     if (preview_.active && fade_curvature_ > 0.0 && !corridor_clear(robot, state.yaw)) {
       preview_ = {};
     }
@@ -105,6 +132,15 @@ private:
       });
   }
 
+  struct Reference
+  {
+    std::mutex mutex;
+    double stamp{-1.0};
+    double rate{0.0};
+  };
+  std::shared_ptr<Reference> reference_;
+  rclcpp::Clock::SharedPtr clock_;
+  rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr subscription_;
   bool october_tracking_{false};
   double forward_speed_{0.0};
   double lookahead_{1.8};

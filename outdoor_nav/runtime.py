@@ -13,7 +13,7 @@ import time
 import yaml
 
 import rclpy
-from geometry_msgs.msg import PoseStamped, Twist
+from geometry_msgs.msg import PoseStamped, Twist, TwistStamped
 from nav_msgs.msg import Odometry, OccupancyGrid, Path as NavPath
 from nav2_msgs.action import ComputePathToPose, FollowPath, NavigateToPose
 from action_msgs.srv import CancelGoal
@@ -36,6 +36,7 @@ from .recorder import Recorder
 from .core.scan_health import acquisition_time, acquisition_monotonic, healthy_scan
 from .core.straighten import straighten
 from .core.gait import GaitSchedule, FLAT, STAIRS, chassis_prepared
+from .core.dynamic_angle import steering_reference
 from .core.guidance import projection
 from .core.scan_gate import stairs_obstacle_off
 from std_srvs.srv import Empty
@@ -204,6 +205,9 @@ class OutdoorExecutor(Executor):
             self.create_timer(
                 interval, callback, clock=self.steady, callback_group=self.group
             )
+        if self.runtime.get("ranger_segments"):
+            self.steering_pub = self.create_publisher(TwistStamped, "/navigation/straight_reference", 1)
+            self.create_timer(.1, self.steering_tick, clock=self.steady, callback_group=self.group)
         if not latest:
             self.create_timer(0.1, self.scan_gate_tick, clock=self.steady, callback_group=self.group)
         self.controller_parameters = self.create_client(
@@ -363,6 +367,23 @@ class OutdoorExecutor(Executor):
         self.gait_logged = (target, reason, failed)
         if confirmed or target is None:
             self.gait_requested_at = None
+
+    def steering_tick(self):
+        guidance = self.route_guidance
+        if (guidance is None or self.stopping or self.heading_survey.active
+                or time.monotonic() - self.velocity_at >= .3):
+            return
+        pose = self.pose()
+        if pose is None or pose["age_s"] >= .3:
+            return
+        accuracy = ((self.geo or {}).get("rtk") or {}).get("horizontal_accuracy_m")
+        rate = steering_reference(guidance, pose, self.odom_twist[0], accuracy)
+        if rate is not None:
+            msg = TwistStamped()
+            msg.header.stamp = self.get_clock().now().to_msg()
+            msg.header.frame_id = self.base_frame
+            msg.twist.angular.z = rate
+            self.steering_pub.publish(msg)
 
     def safety_tick(self):
         with self.state_lock:

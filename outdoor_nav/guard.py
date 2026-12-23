@@ -6,6 +6,7 @@ import time
 import signal
 from rclpy.signals import SignalHandlerOptions
 from .configuration import load_runtime
+from .core.ranger_turn import cruise_turn
 from .core.scan_health import acquisition_monotonic, healthy_scan
 
 import rclpy
@@ -22,13 +23,16 @@ class Watchdog(Node):
         self.declare_parameter("robot_config", "")
         self.declare_parameter("diagnostic", False)
         self.diagnostic = self.get_parameter("diagnostic").value
-        self.config = load_runtime(self.get_parameter("robot_config").value)["policy"]
+        runtime = load_runtime(self.get_parameter("robot_config").value)
+        self.config = runtime["policy"]
+        self.cruise_filter = runtime.get("ranger_segments", False)
         self.command, self.command_at, self.scan_at, self.geo_at = (
             Twist(),
             0.0,
             0.0,
             0.0,
         )
+        self.clear_ahead = False
         self.ready = False
         self.conflict = False
         self.pub = self.create_publisher(
@@ -74,7 +78,13 @@ class Watchdog(Node):
     def scan(self, msg):
         now_s = self.get_clock().now().nanoseconds / 1e9
         if healthy_scan(msg, now_s, self.config["sensor_timeout_s"]):
-            self.scan_at = max(self.scan_at, acquisition_monotonic(msg, now_s, time.monotonic()))
+            acquired = acquisition_monotonic(msg, now_s, time.monotonic())
+            if acquired >= self.scan_at:
+                self.scan_at = acquired
+                self.clear_ahead = self.cruise_filter and not any(
+                    msg.range_min <= r <= 6. and math.cos(msg.angle_min+i*msg.angle_increment) > 0
+                    for i, r in enumerate(msg.ranges)
+                )
 
     def tick(self):
         now = time.monotonic()
@@ -102,6 +112,9 @@ class Watchdog(Node):
                     -self.config["max_angular_speed_rps"],
                     min(self.config["max_angular_speed_rps"], z),
                 )
+                z_clamped = cruise_turn(
+                    output.linear.x, z_clamped, self.config["max_speed_mps"],
+                    self.config.get("nav2_angular_deadband_rps", 0.), getattr(self, "clear_ahead", False))
                 # The chassis has a turn dead-zone: commands below this are
                 # ignored, so lift any non-zero turn above the dead-zone.
                 min_w = self.config.get("min_angular_speed_rps", 0.0)

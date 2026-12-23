@@ -37,7 +37,7 @@ def project(points, enabled, level=True, frame="livox_frame"):
         return tf
 
     node = NS(near=.2, far=.5, ramp=8., ceiling=.7, lidar_height=.42,
-              ranger_mid360=enabled, buffer=NS(lookup_transform=lookup), publisher=Mock())
+              mask_front_echo=not enabled, ranger_mid360=enabled, buffer=NS(lookup_transform=lookup), publisher=Mock())
     CloudHeightFilter.receive(node, msg)
     node.publisher.publish.assert_called_once()
     result = node.publisher.publish.call_args.args[0]
@@ -90,3 +90,9 @@ def test_scan_forwarding_preserves_stair_gate_and_rejects_old_scans(latest):
         node.scan_gate_tick()
     node.clear_costmaps[0].call_async.assert_called_once()
     node.obstacle_scan_pub.publish.assert_called_once()
+
+
+def test_ranger_keeps_a_real_return_inside_other_robots_front_mask():
+    hit = [(.53, 0., .3, 12, 1)]
+    assert project(hit, True)["x"] == pytest.approx([.53])
+    assert not len(project(hit, False))

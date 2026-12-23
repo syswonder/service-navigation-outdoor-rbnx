@@ -44,7 +44,9 @@ async def plan_segments(node, guidance, window, position, plan_leg):
             return None
         if first_stamp is None:
             first_stamp = acquisition_time(grid)
-        point = reference if checkpoint or final else free_via_point(reference, grid)
+        point = reference if checkpoint or final else free_via_point(
+            reference, grid, radius_m=max(1., node.config.get("footprint_radius_m", .6)
+                                          + node.config.get("inflation_padding_m", .1)))
         heading = math.atan2(point['y']-previous['y'], point['x']-previous['x'])
         leg, status = await plan_leg(start, point, heading)
         if leg is not None:
@@ -70,9 +72,9 @@ async def plan_segments(node, guidance, window, position, plan_leg):
             now = node.get_clock().now().nanoseconds / 1e9
             scan = node.scan
             # Only a current laser return and a successful bypass can confirm a skip.
-            if (not final and len(window) < 12 and distance(points[index+1], position) <= 6.
+            if (not final and len(window) < 12 and distance(points[index+1], position) <= guidance.horizon
                     and scan is not None and healthy_scan(scan, now, node.config['sensor_timeout_s'])
-                    and observed_obstacle(reference, node.global_map, position, now, scan=scan)):
+                    and observed_obstacle(reference, node.global_map, position, now, scan=scan, max_range=guidance.horizon)):
                 if offset+1 == len(window) or index+1 < window[offset+1]:
                     window.insert(offset+1, index+1)
                 pending.add(index)

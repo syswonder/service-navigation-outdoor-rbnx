@@ -30,13 +30,13 @@ bash scripts/build.sh
 2. 安装 colcon、支持 C++17 的编译器和 `ros-humble-nav2-dwb-controller`。在整机目录执行 `OUTDOOR_BUILD_RANGER_DWB=1 rbnx build -f robonix_manifest.yaml`。
 3. 配置默认禁止运动，指令发往非运动话题。归档车辆没有单独的底盘就绪服务。实车启用前核对底盘、安装位置、标定、反馈及速度话题，确认项应以该车实际验收结果为准。
 
-12 月 18 日运行配置中，非零转向指令的最小角速度是 0.01 rad/s。零指令保持为零，±0.003 会被抬到 ±0.01。若未显式配置 `policy.min_angular_speed_rps`，Ranger 默认使用 0.01，标准配置仍为 0。`FollowPath.min_speed_theta` 与 `policy.nav2_angular_deadband_rps` 均保持 0。执行器与 DWB 的停车阈值分别为 0.10 和 0.03 m/s，点云和 Nav2 的坐标变换容差分别为 3 和 0.2 秒。启动后可在运行目录核对 `runtime.json` 与 `effective_nav2.yaml`。
+12 月 18 日运行配置中，非零转向指令的最小角速度是 0.01 rad/s。零指令保持为零，±0.003 会被抬到 ±0.01。若未显式配置 `policy.min_angular_speed_rps`，Ranger 默认使用 0.01，标准配置仍为 0。`FollowPath.min_speed_theta` 保持 0。Ranger 在前方空旷且达到巡航速度时过滤小于 0.03 rad/s 的转向。将 `policy.nav2_angular_deadband_rps` 设为 0 可关闭过滤。详见[仿真结果](docs/ranger-field.md)。执行器与 DWB 的停车阈值分别为 0.10 和 0.03 m/s，点云和 Nav2 的坐标变换容差分别为 3 和 0.2 秒。启动后可在运行目录核对 `runtime.json` 与 `effective_nav2.yaml`。
 
 该配置已启用两项输入优化。仅当 `livox_frame` 到 `base_link` 的变换已包含雷达离地高度时启用 `ranger_mid360`。它剔除无效零点，并检查车前 1～2 米范围内第 2、3 线的孤立弱回波。细小、深色障碍物需要现场验证。
 
 `low_latency_inputs` 让转向、速度、定位和扫描只保留最新数据。有效扫描会立即经过楼梯模式检查再转发，仅网页点云预览限为每秒 4 次。状态接口及任务记录中的 `input_age_s` 可查看各路数据的年龄。Ranger 示例按这套链路设置了 0.14 秒预测延迟，实车运行前需复测 `/navigation/controller_command` 上 20 Hz 的平滑指令到实际转向的延迟。订阅 `/experiment/controller_pose` 可录制控制器输入位姿。
 
-选择 Ranger 延迟补偿控制器后，无步态区段的路线按实车方式规划。先将简化后的路线分成每段最长 4 米的短段，向前约 6 米，逐段用 NavFn 规划。下一段从上一段的实际终点接续。普通中间点被占用时，只在 1 米内寻找替代点。保留规划器给出的绕障路径，不做全图选点或额外拉直。远处终点可在图外，若当前短段超出地图或地图已满 3 秒，则等待重规划。
+选择 Ranger 延迟补偿控制器后，无步态区段的路线按实车方式规划。先将简化后的路线分成每段最长 2 米的短段，向前最多 8 米，逐段用 NavFn 规划。下一段从上一段的实际终点接续。普通中间点被占用时，在膨胀半径内寻找替代点，搜索半径至少 1 米。保留规划器给出的绕障路径，不做全图选点或额外拉直。远处终点可在图外，若当前短段超出地图或地图已满 3 秒，则等待重规划。
 
 Ranger 默认使用 200 × 200 米、分辨率 0.1 米的滚动地图。部署配置优先，若已使用旧示例，请删除或替换原有的 20 米配置。
 

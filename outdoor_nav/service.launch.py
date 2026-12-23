@@ -37,6 +37,13 @@ def nodes(context):
                        ("trans_stopped_velocity", robot["stopped_linear_mps"])):
         if not runtime.get("ranger_segments") or key not in follow:
             follow[key] = value
+    ranger = runtime.get("ranger_segments", False)
+    horizon = robot["planning_horizon_m"] if ranger else 6.
+    local_size = max(8, math.ceil(2 * (horizon + robot["footprint_radius_m"]))) if ranger else 8
+    if ranger:
+        # DWB caches this separately from the per-leg goal checker.
+        radius = min(.10, .4 * robot["gait_boundary_tolerance_m"])
+        follow["xy_goal_tolerance"] = follow["RotateToGoal.xy_goal_tolerance"] = radius
     nav2_tf = follow["transform_tolerance"]
     controllers["StairsFollowPath"] = {
         "plugin": "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController",
@@ -80,8 +87,8 @@ def nodes(context):
             "transform_tolerance": nav2_tf,
             "resolution": float(grid["resolution"]),
             "robot_radius": robot["footprint_radius_m"],
-            "width": 8 if rolling else math.ceil(grid["width"] * grid["resolution"]),
-            "height": 8 if rolling else math.ceil(grid["height"] * grid["resolution"]),
+            "width": local_size if rolling else math.ceil(grid["width"] * grid["resolution"]),
+            "height": local_size if rolling else math.ceil(grid["height"] * grid["resolution"]),
             "plugins": ["obstacle_layer", "inflation_layer"],
             "obstacle_layer": {
                 "plugin": "nav2_costmap_2d::ObstacleLayer",
@@ -95,8 +102,8 @@ def nodes(context):
                     "marking": True,
                     "clearing": True,
                     "inf_is_valid": True,
-                    "obstacle_max_range": 6.0,
-                    "raytrace_max_range": 8.0,
+                    "obstacle_max_range": horizon,
+                    "raytrace_max_range": max(8., horizon+1.),
                 },
             },
             "inflation_layer": {
@@ -177,6 +184,8 @@ def nodes(context):
                 "-p",
                 "lidar_height_m:=" + repr(robot["lidar_height_m"]),
                 "-p",
+                "mask_front_echo:=" + str(robot["mask_front_echo"]).lower(),
+                "-p",
                 "ranger_mid360:=" + str(robot.get("ranger_mid360", False)).lower(),
             ],
             output="screen",
@@ -196,7 +205,7 @@ def nodes(context):
                     "max_height": 1.0e6,
                     "range_min": robot["scan_range_min_m"]
                     or robot["footprint_radius_m"],
-                    "range_max": 8.0,
+                    "range_max": max(8., horizon+1.),
                     "use_inf": True,
                 }
             ],

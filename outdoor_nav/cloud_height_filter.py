@@ -62,6 +62,7 @@ class CloudHeightFilter(Node):
                 "cloud_max_height_m %.2f is below the far height threshold; "
                 "using %.2f for far points" % (requested, self.ceiling)
             )
+        self.mask_front_echo = self.declare_parameter("mask_front_echo", True).value
         self.ranger_mid360 = self.declare_parameter("ranger_mid360", False).value
         self.buffer = Buffer(cache_time=Duration(seconds=2.0))
         self.listener = TransformListener(self.buffer, self)
@@ -115,7 +116,8 @@ class CloudHeightFilter(Node):
         # own pitch/roll (e.g. standing on a step) must not turn the rising
         # ground into an obstacle ahead. Falls back to the body frame when the
         # map transform is unavailable.
-        keep = ~exclude_self_body(xyz[0], xyz[1])
+        keep = (~exclude_self_body(xyz[0], xyz[1]) if self.mask_front_echo
+                else np.ones(count, dtype=bool))
         try:
             level = self.buffer.lookup_transform(
                 "map", "base_link", msg.header.stamp, timeout=timeout
